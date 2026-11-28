@@ -82,7 +82,6 @@ The v2.0.6 Release build completed with **0 warnings and 0 errors**. Podcast dis
 
 The complete `--selftest` did **not** finish: the live India Top 100 check received 71 playable tracks while the test threshold is 80. This is recorded as a live network/content threshold failure, not a compile failure. The Windows installer was built but was not launched on a Windows machine in the build environment; Windows GUI, audio and installer runtime behaviour are therefore not claimed as verified. See **[BUILD-REPORT-v2.0.6.md](BUILD-REPORT-v2.0.6.md)** for the exact scope and limitations.
 
-See **[RELEASE-NOTES-v2.0.6.md](RELEASE-NOTES-v2.0.6.md)** for the complete change log.
 
 ## Playback and library
 
