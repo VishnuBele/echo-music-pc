@@ -79,6 +79,8 @@ public static class YouTubeClients
         ["albums"] = "EgWKAQIYAWoKEAkQChAFEAMQBA%3D%3D",
         ["artists"] = "EgWKAQIgAWoKEAkQChAFEAMQBA%3D%3D",
         ["playlists"] = "EgeKAQQoADgBagwQDhAKEAMQBRAJEAQ%3D",
+        ["podcasts"] = "EgWKAQJQAWoKEAkQBRAKEAMQBA%3D%3D",
+        ["episodes"] = "EgWKAQJIAWoKEAkQBRAKEAMQBA%3D%3D",
     };
 }
 
@@ -588,6 +590,40 @@ public sealed class InnerTubeClient
             catch { }
         }
         return page;
+    }
+
+    public async Task<PodcastDiscoveryResult> GetPodcastDiscoveryAsync(CancellationToken ct = default)
+    {
+        var homeRoot = await PostAsync("browse", new JsonObject { ["browseId"] = "FEmusic_home" }, ct: ct);
+        var home = InnertubeParsers.ParseHome(homeRoot, includePodcastChip: true);
+        var chip = home.MoodChips.FirstOrDefault(c => c.Title.Contains("podcast", StringComparison.OrdinalIgnoreCase));
+        string browseId = chip?.BrowseId ?? "FEmusic_home";
+        var body = new JsonObject { ["browseId"] = browseId };
+        if (!string.IsNullOrWhiteSpace(chip?.Params)) body["params"] = chip.Params;
+        var root = await PostAsync("browse", body, ct: ct);
+        return new PodcastDiscoveryResult
+        {
+            Sections = InnertubeParsers.ParseShelves(root),
+            Episodes = InnertubeParsers.ParsePodcastEpisodes(root),
+            Shows = InnertubeParsers.ParsePodcastShows(root),
+            Continuation = InnertubeParsers.FindSectionContinuation(root),
+        };
+    }
+
+    public async Task<PodcastDiscoveryResult> GetPodcastContinuationAsync(string continuation, CancellationToken ct = default)
+    {
+        string enc = Uri.EscapeDataString(continuation);
+        var root = await PostAsync("browse", new JsonObject(), queryExtra: $"ctoken={enc}&continuation={enc}&type=next", ct: ct);
+        return new PodcastDiscoveryResult { Sections = InnertubeParsers.ParseShelves(root), Episodes = InnertubeParsers.ParsePodcastEpisodes(root), Shows = InnertubeParsers.ParsePodcastShows(root), Continuation = InnertubeParsers.FindSectionContinuation(root) };
+    }
+
+    public async Task<PodcastDiscoveryResult> GetPodcastShowAsync(string browseId, string? browseParams = null, CancellationToken ct = default)
+    {
+        var body = new JsonObject { ["browseId"] = browseId };
+        if (!string.IsNullOrWhiteSpace(browseParams)) body["params"] = browseParams;
+        var root = await PostAsync("browse", body, ct: ct);
+        var show = new MediaCardItem { Id = browseId, Kind = "podcast", Title = InnertubeParsers.ExtractAnyHeaderTitle(root) ?? "Podcast", Params = browseParams };
+        return new PodcastDiscoveryResult { Episodes = InnertubeParsers.ParsePodcastEpisodes(root, show), Shows = new() { show }, Sections = InnertubeParsers.ParseShelves(root), Continuation = InnertubeParsers.FindSectionContinuation(root) };
     }
 
     public async Task<List<ShelfSection>> GetMoodAndGenresAsync(CancellationToken ct = default)

@@ -35,6 +35,20 @@ public static class Program
             }
             catch { }
         };
+        // Network failures during background refreshes are transient, not fatal app failures.
+        // Walk arbitrary aggregate/inner chains safely; third-party exceptions can contain cycles.
+        TaskScheduler.UnobservedTaskException += (_, e) =>
+        {
+            if (!ContainsNetworkFailure(e.Exception)) return;
+            try
+            {
+                var logDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "EchoMusic");
+                Directory.CreateDirectory(logDir);
+                File.AppendAllText(Path.Combine(logDir, "crash.log"), $"[{DateTimeOffset.Now:O}] Ignored background network exception: {e.Exception.Message}\n\n");
+            }
+            catch { }
+            e.SetObserved();
+        };
 
         if (args.Contains("--selftest", StringComparer.OrdinalIgnoreCase))
         {
@@ -85,6 +99,24 @@ public static class Program
     }
 #endif
 
+    private static bool ContainsNetworkFailure(Exception root)
+    {
+        var seen = new HashSet<Exception>(ReferenceEqualityComparer.Instance);
+        var pending = new Stack<Exception>();
+        pending.Push(root);
+        while (pending.Count > 0)
+        {
+            var current = pending.Pop();
+            if (!seen.Add(current)) continue;
+            if (current is System.Net.Http.HttpRequestException or System.Net.Sockets.SocketException or System.Net.WebException or IOException)
+                return true;
+            if (current is AggregateException aggregate)
+                foreach (var inner in aggregate.InnerExceptions) pending.Push(inner);
+            if (current.InnerException is { } child) pending.Push(child);
+        }
+        return false;
+    }
+
     public static AppBuilder BuildAvaloniaApp()
         => AppBuilder.Configure<App>()
             .UsePlatformDetect()
@@ -93,7 +125,7 @@ public static class Program
 
     private static async Task<int> RunHeadlessSelfTestAsync()
     {
-        Console.WriteLine("=== Echo Music v2.0.5 Native Engine End-to-End Self-Test ===");
+        Console.WriteLine("=== Echo Music v2.0.6 Native Engine End-to-End Self-Test ===");
 
         var spotifyMatchProbe = MusicDnaAndExtras.PickSpotifyMatch(
             ("Safe Title", "Correct Artist", 200_000),

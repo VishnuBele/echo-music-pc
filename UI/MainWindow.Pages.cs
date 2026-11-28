@@ -1618,7 +1618,7 @@ public partial class MainWindow
             return $"{s.PlaybackSpeed:0.00}x";
         }));
 
-        dspStack.Children.Add(BuildLabeledSlider("Hall Reverb Wet Mix", s.AmbientReverb ? $"{(int)(s.ReverbMix * 100)}%" : "Off", 0, 0.55, s.AmbientReverb ? s.ReverbMix : 0, v =>
+        dspStack.Children.Add(BuildLabeledSlider("Hall Reverb Wet Mix", s.AmbientReverb ? $"{(int)(s.ReverbMix * 100)}%" : "Off", 0, 0.65, s.AmbientReverb ? s.ReverbMix : 0, v =>
         {
             s.AmbientReverb = v > 0.02;
             s.ReverbMix = Math.Round(v, 2);
@@ -2097,7 +2097,17 @@ public partial class MainWindow
         Grid.SetColumn(manageExclusions, 1);
         exclusionsRow.Children.Add(manageExclusions);
         contentCard.Children.Add(exclusionsRow);
-        root.Children.Add(WrapSettingsCard(contentCard, "content exclusions blocked artists blocked albums blocked songs hide video songs video-only discovery search radio"));
+        var dislikedRow = new Grid { ColumnDefinitions = ColumnDefinitions.Parse("*,Auto") };
+        var dislikedCopy = new StackPanel { Spacing = 2, Margin = new Thickness(0, 0, 14, 0), VerticalAlignment = VerticalAlignment.Center };
+        dislikedCopy.Children.Add(new TextBlock { Text = "Disliked songs", FontSize = 14, FontWeight = FontWeight.SemiBold });
+        dislikedCopy.Children.Add(new TextBlock { Text = $"{_store.DislikedSongs.Count} songs · skipped and filtered from discovery", FontSize = 12, Foreground = ResBrush("TextSecondaryBrush"), TextWrapping = TextWrapping.Wrap });
+        dislikedRow.Children.Add(dislikedCopy);
+        var manageDisliked = new Button { Classes = { "pill" }, Content = "Manage dislikes", VerticalAlignment = VerticalAlignment.Center, Padding = new Thickness(13, 7) };
+        manageDisliked.Click += (_, _) => OpenDislikedSongsModal();
+        Grid.SetColumn(manageDisliked, 1);
+        dislikedRow.Children.Add(manageDisliked);
+        contentCard.Children.Add(dislikedRow);
+        root.Children.Add(WrapSettingsCard(contentCard, "content exclusions dislikes disliked songs blocked artists blocked albums blocked songs hide video songs video-only discovery search radio"));
 
         // 3. Lyrics Translation & AI Route + Region
         var lyrCard = new StackPanel { Spacing = 14 };
@@ -2315,6 +2325,7 @@ public partial class MainWindow
             Foreground = ResBrush("TextMutedBrush"),
         });
         root.Children.Add(WrapSettingsCard(sysCard, "system update backup restore storage data folder account logs about version"));
+
         root.Children.Add(noSettingsMatch);
         settingsSearch.Text = _settingsSearchQuery;
         ApplySettingsSearch();

@@ -899,7 +899,7 @@ public sealed class EchoMasterMixer : ISampleProvider
         }
 
         int outFrames = count / Channels;
-        double speed = Math.Clamp(PlaybackSpeed, 0.5, 1.75);
+        double speed = Math.Clamp(PlaybackSpeed, 0.5, 2.0);
         int producedSamples;
 
         if (Math.Abs(speed - 1.0) < 0.005)
@@ -1394,12 +1394,18 @@ public sealed class AudioEngine : IDisposable
     }
 
 
+    public void RefreshPlaybackSpeed()
+    {
+        _mixer.PlaybackSpeed = CurrentTrack?.IsPodcastEpisode == true ? _store.Settings.PodcastPlaybackSpeed : _store.Settings.PlaybackSpeed;
+        StateChanged?.Invoke();
+    }
+
     public void ApplySettingsFromStore()
     {
         var s = _store.Settings;
         _mixer.MasterVolume = (float)s.Volume;
         _mixer.NormalizeLoudness = s.NormalizeVolume;
-        _mixer.PlaybackSpeed = s.PlaybackSpeed;
+        _mixer.PlaybackSpeed = CurrentTrack?.IsPodcastEpisode == true ? s.PodcastPlaybackSpeed : s.PlaybackSpeed;
         _mixer.PitchLockSpeed = s.PitchLockSpeed;
         _mixer.AmbientReverb = s.AmbientReverb;
         _mixer.ReverbMix = (float)s.ReverbMix;
@@ -2403,6 +2409,7 @@ public sealed class AudioEngine : IDisposable
                 return;
             }
 
+            _mixer.PlaybackSpeed = nextTrack.IsPodcastEpisode ? _store.Settings.PodcastPlaybackSpeed : _store.Settings.PlaybackSpeed;
             TrackChanged?.Invoke(nextTrack);
             StateChanged?.Invoke();
         }
@@ -2480,6 +2487,7 @@ public sealed class AudioEngine : IDisposable
         outgoing?.Dispose();
         fading?.Dispose();
         _mixer.ResetTrackDspState();
+        _mixer.PlaybackSpeed = track.IsPodcastEpisode ? _store.Settings.PodcastPlaybackSpeed : _store.Settings.PlaybackSpeed;
         _crossfadeTriggeredForTrack = false;
         _activeSkipSegments = new();
         _triggeredSkipIndices.Clear();
@@ -2828,7 +2836,7 @@ public sealed class AudioEngine : IDisposable
             return 0;
         double positionDelta = currentPositionSec - previousPositionSec;
         if (positionDelta < 0.02) return 0; // paused/buffering/backward seek
-        double expectedDelta = elapsedMilliseconds / 1000.0 * Math.Clamp(playbackSpeed, 0.5, 1.75);
+        double expectedDelta = elapsedMilliseconds / 1000.0 * Math.Clamp(playbackSpeed, 0.5, 2.0);
         if (positionDelta > expectedDelta * 1.8 + 0.25) return 0; // forward seek, not listened time
         return Math.Max(0, (long)Math.Round(Math.Min(elapsedMilliseconds, 1500)));
     }

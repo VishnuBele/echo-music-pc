@@ -52,6 +52,7 @@ public partial class MainWindow : Window
     private bool _suppressNavPush;
     private string _activeNavKey = "home";
     private string _currentLibraryTab = "overview";
+    private DateTime _lastPodcastProgressSaveUtc = DateTime.MinValue;
 
     // Right panel state ("now" | "queue" | "lyrics" | "dna")
     private string _dockTab = "now";
@@ -414,11 +415,11 @@ public partial class MainWindow : Window
 #if UPDATE_POPUP_PREVIEW
         await Task.Delay(1200); // Let the first screen settle before the local preview.
         var preview = new AppReleaseInfo(
-            "v2.0.5",
-            new Version(2, 0, 5),
+            "v2.0.6",
+            new Version(2, 0, 6, 0),
             "https://github.com/VishnuBele/echo-music-pc/releases/latest",
             null,
-            "# Echo Music PC v2.0.5\n\n**Home and playback refresh**\n\n- Home refresh rotates the Suggested for You pick.\n- The refreshed pick stays idle until the listener explicitly presses Play.\n- Refreshing Home invalidates pending old radio results and replaces the generated next-song tail.\n\n*Preview only — no update will be downloaded or installed.*",
+            "# Echo Music PC v2.0.6\n\n**Podcast and search update**\n\n- Adds dedicated podcast and episode search filters.\n- Loads podcast pages as you browse, with an expandable single-row show picker.\n- Refines the Podcasts icon and page description.\n\n*Preview only — no update will be downloaded or installed.*",
             new DateTimeOffset(2026, 10, 26, 0, 0, 0, TimeSpan.Zero));
         Dispatcher.UIThread.Post(() => ShowStartupUpdateModal(preview, previewOnly: true));
         return;
@@ -945,6 +946,7 @@ public partial class MainWindow : Window
         NavHomeBtn.Click += async (_, _) => await NavigateToAsync("home", () => LoadHomeViewAsync(null));
         NavExploreBtn.Click += async (_, _) => await NavigateToAsync("explore", LoadExploreViewAsync);
         NavFlowBtn.Click += async (_, _) => await NavigateToAsync("flow", LoadMusicFlowViewAsync);
+        NavPodcastsBtn.Click += async (_, _) => await NavigateToAsync("podcasts", LoadPodcastsViewAsync);
         NavLibraryBtn.Click += async (_, _) => await NavigateToAsync("library", () => { RenderLibraryView("overview"); return Task.CompletedTask; });
         NavLikedBtn.Click += async (_, _) => await NavigateToAsync("liked", () => { RenderLibraryView("liked"); return Task.CompletedTask; });
         NavDownloadsBtn.Click += async (_, _) => await NavigateToAsync("downloads", () => { RenderDownloadsView(); return Task.CompletedTask; });
@@ -983,6 +985,7 @@ public partial class MainWindow : Window
                 UpdateNowPlayingUi();
             }
         };
+        FsDislikeBtn.Click += (_, _) => ToggleCurrentDislike();
         FsDownloadBtn.Click += (_, _) =>
         {
             if (_audio.CurrentTrack is { IsLocal: false } tr)
@@ -1090,6 +1093,7 @@ public partial class MainWindow : Window
             if (_audio.CurrentTrack is { } playing) OpenTrackContextMenu(playing, null, NowMoreBtn, PlacementMode.Bottom);
         };
 
+        NowDislikeBtn.Click += (_, _) => ToggleCurrentDislike();
         NowLikeBtn.Click += (_, _) =>
         {
             if (_audio.CurrentTrack is { } tr)
@@ -1323,6 +1327,12 @@ public partial class MainWindow : Window
         bool foregroundVisible = IsForegroundVisible;
         if (foregroundVisible != _lastForegroundVisible) UpdateWindowActivityState();
         _audio.TickMaintenance();
+        var podcastTrack = _audio.CurrentTrack;
+        if (podcastTrack?.IsPodcastEpisode == true && (DateTime.UtcNow - _lastPodcastProgressSaveUtc).TotalSeconds >= 15)
+        {
+            _lastPodcastProgressSaveUtc = DateTime.UtcNow;
+            _store.UpdatePodcastProgress(podcastTrack, _audio.PositionSeconds, _audio.DurationSeconds);
+        }
         if (!foregroundVisible) return;
         var desiredInterval = DesiredUiInterval;
         if (_uiTimer.Interval != desiredInterval) _uiTimer.Interval = desiredInterval;
@@ -1673,6 +1683,7 @@ public partial class MainWindow : Window
 
     private async void OnTrackChangedUi(TrackItem? track)
     {
+        if (track?.IsPodcastEpisode == true) _store.RestorePodcastEpisode(track.Id);
         _lyricsFetchCts?.Cancel();
         _lyricsFetchCts?.Dispose();
         _lyricsFetchCts = track is null ? null : new CancellationTokenSource();
@@ -1875,6 +1886,24 @@ public partial class MainWindow : Window
         await FetchAndApplyLyricsAsync(track, cts.Token, forceRefresh: true);
     }
 
+    private void ToggleCurrentDislike()
+    {
+        if (_audio.CurrentTrack is { } track) ToggleDislikeTrack(track);
+    }
+
+    private void ToggleDislikeTrack(TrackItem track)
+    {
+        bool disliked = _store.ToggleDislike(track, _yt);
+        _audio.RemoveDiscoveryExcludedQueuedTracks();
+        ShowToast(disliked ? "Song disliked and removed from recommendations" : "Removed from disliked songs");
+        UpdateNowPlayingUi();
+        if (disliked && _audio.CurrentTrack?.Id == track.Id) _ = _audio.NextAsync();
+        if (_activeNavKey == "search" && !string.IsNullOrWhiteSpace(_activeSearchQuery))
+            _ = ExecuteSearchViewAsync(_activeSearchQuery, _activeSearchFilter);
+        else if (_activeNavKey == "home")
+            _ = LoadHomeViewAsync(_activeMoodParams, _activeMoodBrowseId);
+    }
+
     private void UpdateNowPlayingUi()
     {
         var tr = _audio.CurrentTrack;
@@ -1931,6 +1960,11 @@ public partial class MainWindow : Window
         NowLikeIcon.Foreground = liked ? new SolidColorBrush(accent) : new SolidColorBrush(pal.TextSecondary);
         FsLikeIcon.Data = liked ? Icons.HeartFilled : Icons.HeartOutline;
         FsLikeIcon.Foreground = liked ? new SolidColorBrush(accent) : Brushes.White;
+        bool disliked = tr is not null && _store.IsDisliked(tr.Id);
+        NowDislikeIcon.Data = disliked ? Icons.ThumbDownFilled : Icons.ThumbDownOutline;
+        FsDislikeIcon.Data = disliked ? Icons.ThumbDownFilled : Icons.ThumbDownOutline;
+        NowDislikeIcon.Foreground = disliked ? new SolidColorBrush(Color.Parse("#FF5A65")) : new SolidColorBrush(pal.TextSecondary);
+        FsDislikeIcon.Foreground = disliked ? new SolidColorBrush(Color.Parse("#FF5A65")) : Brushes.White;
 
         bool dl = tr is not null && _store.IsDownloaded(tr.Id);
         NowDownloadIcon.Data = dl ? Icons.CheckCircle : Icons.Download;
@@ -2049,7 +2083,7 @@ public partial class MainWindow : Window
         var map = new (string Key, Button Btn)[]
         {
             ("home", NavHomeBtn), ("explore", NavExploreBtn), ("flow", NavFlowBtn), ("eq", NavEqBtn),
-            ("library", NavLibraryBtn), ("liked", NavLikedBtn), ("downloads", NavDownloadsBtn),
+            ("podcasts", NavPodcastsBtn), ("library", NavLibraryBtn), ("liked", NavLikedBtn), ("downloads", NavDownloadsBtn),
             ("local", NavLocalBtn), ("spotify", NavSpotifyBtn), ("stats", NavStatsBtn), ("about", NavAboutBtn), ("settings", NavSettingsBtn),
         };
         foreach (var (k, btn) in map)
@@ -4227,6 +4261,7 @@ public partial class MainWindow : Window
         result.Videos = result.Videos.Where(t => !_store.IsTrackExcluded(t)).ToList();
         result.Albums = result.Albums.Where(c => !_store.IsMediaCardExcluded(c)).ToList();
         result.Artists = result.Artists.Where(c => !_store.IsMediaCardExcluded(c)).ToList();
+        result.PodcastEpisodes = result.PodcastEpisodes.Where(t => !_store.IsTrackExcluded(t)).ToList();
         if (result.TopResultTrack is { } top && _store.IsTrackExcluded(top)) result.TopResultTrack = null;
         if (result.TopResultCard is { } topCard && _store.IsMediaCardExcluded(topCard)) result.TopResultCard = null;
     }
@@ -4256,7 +4291,7 @@ public partial class MainWindow : Window
             root.Children.Add(new TextBlock { Text = $"Results for \"{query}\"", FontSize = 24, FontWeight = FontWeight.ExtraBold });
 
             var filterRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-            foreach (var (fid, label) in new[] { ("all", "All"), ("songs", "Songs"), ("videos", "Videos"), ("albums", "Albums"), ("artists", "Artists"), ("playlists", "Playlists") })
+            foreach (var (fid, label) in new[] { ("all", "All"), ("songs", "Songs"), ("videos", "Videos"), ("albums", "Albums"), ("artists", "Artists"), ("playlists", "Playlists"), ("podcasts", "Podcasts"), ("episodes", "Episodes") })
             {
                 var cf = fid;
                 var b = new Button
@@ -4310,12 +4345,19 @@ public partial class MainWindow : Window
                 root.Children.Add(BuildShelfElement(new ShelfSection { Title = "Albums", Cards = res.Albums }));
             if (res.Playlists.Count > 0)
                 root.Children.Add(BuildShelfElement(new ShelfSection { Title = "Playlists", Cards = res.Playlists }));
+            if (res.Podcasts.Count > 0)
+                root.Children.Add(BuildShelfElement(new ShelfSection { Title = "Podcasts", Cards = res.Podcasts }));
+            if (res.PodcastEpisodes.Count > 0)
+            {
+                root.Children.Add(SectionHeading("Podcast Episodes", () => _ = _audio.PlayQueueAsync(res.PodcastEpisodes, 0, autoRadioIfSingle: false)));
+                root.Children.Add(BuildTrackListTable(res.PodcastEpisodes, showIndex: false));
+            }
 
             if (!string.IsNullOrEmpty(res.Continuation))
             {
                 string? nextCont = res.Continuation;
-                var seenMoreTrackIds = new HashSet<string>(songs.Concat(videos).Select(t => t.Id), StringComparer.Ordinal);
-                var seenMoreCardIds = new HashSet<string>(res.Albums.Concat(res.Artists).Concat(res.Playlists).Select(c => c.Kind + ":" + c.Id), StringComparer.Ordinal);
+                var seenMoreTrackIds = new HashSet<string>(songs.Concat(videos).Concat(res.PodcastEpisodes).Select(t => t.Id), StringComparer.Ordinal);
+                var seenMoreCardIds = new HashSet<string>(res.Albums.Concat(res.Artists).Concat(res.Playlists).Concat(res.Podcasts).Select(c => c.Kind + ":" + c.Id), StringComparer.Ordinal);
                 var extraHost = new StackPanel { Spacing = 4 };
                 root.Children.Add(extraHost);
 
@@ -4344,6 +4386,12 @@ public partial class MainWindow : Window
                             .Where(t => seenMoreTrackIds.Add(t.Id)).ToList();
                         if (moreTracks.Count > 0)
                             extraHost.Children.Add(BuildTrackListTable(moreTracks, showIndex: false));
+                        var morePodcastEpisodes = more.PodcastEpisodes.Where(t => seenMoreTrackIds.Add(t.Id)).ToList();
+                        if (morePodcastEpisodes.Count > 0)
+                            extraHost.Children.Add(BuildTrackListTable(morePodcastEpisodes, showIndex: false));
+                        var morePodcasts = more.Podcasts.Where(c => seenMoreCardIds.Add(c.Kind + ":" + c.Id)).ToList();
+                        if (morePodcasts.Count > 0)
+                            extraHost.Children.Add(BuildShelfElement(new ShelfSection { Title = "More Podcasts", Cards = morePodcasts }));
                         var moreArtists = more.Artists.Where(c => seenMoreCardIds.Add(c.Kind + ":" + c.Id)).ToList();
                         var moreAlbums = more.Albums.Where(c => seenMoreCardIds.Add(c.Kind + ":" + c.Id)).ToList();
                         var morePlaylists = more.Playlists.Where(c => seenMoreCardIds.Add(c.Kind + ":" + c.Id)).ToList();
@@ -4353,7 +4401,7 @@ public partial class MainWindow : Window
                             extraHost.Children.Add(BuildShelfElement(new ShelfSection { Title = "More Albums", Cards = moreAlbums }));
                         if (morePlaylists.Count > 0)
                             extraHost.Children.Add(BuildShelfElement(new ShelfSection { Title = "More Playlists", Cards = morePlaylists }));
-                        if (moreTracks.Count == 0 && moreArtists.Count == 0 && moreAlbums.Count == 0 && morePlaylists.Count == 0)
+                        if (moreTracks.Count == 0 && morePodcastEpisodes.Count == 0 && morePodcasts.Count == 0 && moreArtists.Count == 0 && moreAlbums.Count == 0 && morePlaylists.Count == 0)
                             ShowToast("No additional results came back from YouTube Music.");
                         if (string.IsNullOrEmpty(nextCont)) moreSearchBtn.IsVisible = false;
                         else { moreSearchBtn.Content = "Load more results"; moreSearchBtn.IsEnabled = true; }
@@ -4368,7 +4416,7 @@ public partial class MainWindow : Window
                 root.Children.Add(moreSearchBtn);
             }
 
-            if (songs.Count == 0 && res.Albums.Count == 0 && res.Artists.Count == 0 && res.Playlists.Count == 0 && videos.Count == 0)
+            if (songs.Count == 0 && res.Albums.Count == 0 && res.Artists.Count == 0 && res.Playlists.Count == 0 && res.Podcasts.Count == 0 && res.PodcastEpisodes.Count == 0 && videos.Count == 0)
                 root.Children.Add(EmptyHint($"No matches found for \"{query}\"."));
 
             SetCenterContent(root);
@@ -5670,7 +5718,9 @@ public partial class MainWindow : Window
             // Do not also start the generic YouTube playlist request; its late response can replace
             // the local playlist page with an empty remote result.
             if (localPlaylist) return;
-            if (card.Kind == "album")
+            if (card.Kind == "podcast")
+                await NavigateToAsync("podcast:" + card.Id, () => LoadPodcastShowViewAsync(card));
+            else if (card.Kind == "album")
                 await NavigateToAsync("album:" + card.Id, () => LoadAlbumDetailAsync(card.Id));
             else if (card.Kind == "artist")
                 await NavigateToAsync("artist:" + card.Id, () => LoadArtistDetailAsync(card.Id));
@@ -5855,6 +5905,8 @@ public partial class MainWindow : Window
                     var queue = playbackQueue ?? tracks;
                     int queueIndex = idx + indexOffset;
                     await _audio.PlayQueueAsync(queue, queueIndex, autoRadioIfSingle: queue.Count == 1, collectionContext: collectionContext);
+                    if (tr.IsPodcastEpisode && _store.PodcastProgress.TryGetValue(tr.Id, out var episodeProgress) && !episodeProgress.Finished && episodeProgress.PositionSeconds >= 30)
+                        _audio.Seek(episodeProgress.PositionSeconds);
                 }
             };
             AttachTrackRowInteractions(rowBorder, tr, localPlaylistOwner, moreBtn);
@@ -6038,6 +6090,38 @@ public partial class MainWindow : Window
         }
         menu.Items.Add(addToPlMenu);
 
+        if (tr.IsPodcastEpisode)
+        {
+            var speed = BuildIconMenuItem($"Podcast speed · {_store.Settings.PodcastPlaybackSpeed:0.##}×", Icons.Waveform);
+            speed.Click += (_, _) =>
+            {
+                double next = _store.CyclePodcastPlaybackSpeed();
+                if (_audio.CurrentTrack?.IsPodcastEpisode == true) _audio.RefreshPlaybackSpeed();
+                ShowToast($"Podcast playback speed: {next:0.##}×");
+            };
+            menu.Items.Add(speed);
+            if (_store.PodcastProgress.TryGetValue(tr.Id, out var podcastProgress) && !podcastProgress.Finished && !podcastProgress.Dismissed)
+            {
+                var dismiss = BuildIconMenuItem("Dismiss from Continue listening", Icons.CheckCircle);
+                dismiss.Click += (_, _) =>
+                {
+                    _store.DismissPodcastEpisode(tr.Id);
+                    ShowToast("Episode removed from Continue listening");
+                    if (_activeNavKey == "podcasts") _ = LoadPodcastsViewAsync();
+                };
+                menu.Items.Add(dismiss);
+            }
+            if (_audio.CurrentTrack?.Id == tr.Id)
+            {
+                var back = BuildIconMenuItem("Skip back 15 seconds", Icons.Prev);
+                back.Click += (_, _) => _audio.Seek(Math.Max(0, _audio.PositionSeconds - 15));
+                menu.Items.Add(back);
+                var forward = BuildIconMenuItem("Skip ahead 30 seconds", Icons.Next);
+                forward.Click += (_, _) => _audio.Seek(Math.Min(_audio.DurationSeconds, _audio.PositionSeconds + 30));
+                menu.Items.Add(forward);
+            }
+        }
+
         if (localOwner is not null)
         {
             var rmItem = BuildIconMenuItem($"Remove from {localOwner.Name}", Icons.Trash);
@@ -6060,6 +6144,11 @@ public partial class MainWindow : Window
             if (_dockOpen && _dockTab == "now") RenderRightDock();
         };
         menu.Items.Add(likeItem);
+
+        bool isDisliked = _store.IsDisliked(tr.Id);
+        var dislikeItem = BuildIconMenuItem(isDisliked ? "Remove from Disliked Songs" : "Dislike this song", isDisliked ? Icons.ThumbDownFilled : Icons.ThumbDownOutline, isDisliked ? new SolidColorBrush(Color.Parse("#FF5A65")) : null);
+        dislikeItem.Click += (_, _) => ToggleDislikeTrack(tr);
+        menu.Items.Add(dislikeItem);
 
         AddMenuDivider(menu);
         var mAddQ = BuildIconMenuItem("Add to Queue", Icons.Queue);
@@ -6136,6 +6225,45 @@ public partial class MainWindow : Window
     }
 
     // --------------------------------------------------------- Modals & Helpers
+
+    private void OpenDislikedSongsModal()
+    {
+        var stack = new StackPanel { Spacing = 14, Width = 476, HorizontalAlignment = HorizontalAlignment.Stretch };
+        stack.Children.Add(new TextBlock { Text = "Disliked Songs", FontSize = 19, FontWeight = FontWeight.Bold });
+        stack.Children.Add(new TextBlock { Text = "Disliked songs are skipped when possible and filtered from discovery, search suggestions, and radio. Restoring a song makes it eligible again.", FontSize = 12.5, Foreground = ResBrush("TextSecondaryBrush"), TextWrapping = TextWrapping.Wrap });
+        var list = new StackPanel { Spacing = 6 };
+        var empty = new TextBlock { Text = "No disliked songs yet. Use the thumbs-down button beside the player controls or a song’s ⋯ menu.", FontSize = 13, Foreground = ResBrush("TextSecondaryBrush"), TextWrapping = TextWrapping.Wrap, IsVisible = _store.DislikedSongs.Count == 0, Margin = new Thickness(2, 6) };
+        void Refresh()
+        {
+            list.Children.Clear();
+            var disliked = _store.DislikedSongs.ToList();
+            empty.IsVisible = disliked.Count == 0;
+            foreach (var track in disliked)
+            {
+                var item = track;
+                var row = new Grid { ColumnDefinitions = ColumnDefinitions.Parse("*,Auto"), Margin = new Thickness(0, 1) };
+                var copy = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(2, 0, 10, 0) };
+                copy.Children.Add(new TextBlock { Text = item.Title, FontSize = 13.5, FontWeight = FontWeight.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis });
+                copy.Children.Add(new TextBlock { Text = item.ArtistNames, FontSize = 11.5, Foreground = ResBrush("TextSecondaryBrush"), TextTrimming = TextTrimming.CharacterEllipsis });
+                row.Children.Add(copy);
+                var restore = new Button { Classes = { "pill" }, Content = "Restore", Padding = new Thickness(11, 5), VerticalAlignment = VerticalAlignment.Center };
+                restore.Click += (_, _) => { _store.ToggleDislike(item); _audio.RemoveDiscoveryExcludedQueuedTracks(); Refresh(); };
+                Grid.SetColumn(restore, 1);
+                row.Children.Add(restore);
+                list.Children.Add(new Border { Background = ResBrush("BgSurfaceBrush"), CornerRadius = new CornerRadius(8), Padding = new Thickness(9, 7), Child = row });
+            }
+        }
+        Refresh();
+        stack.Children.Add(empty);
+        stack.Children.Add(new ScrollViewer { MaxHeight = 380, Content = list, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
+        var footer = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+        var done = new Button { Classes = { "accentBtn" }, Content = "Done" };
+        done.Click += (_, _) => { ModalBackdrop.IsVisible = false; RenderSettingsView(); };
+        footer.Children.Add(done);
+        stack.Children.Add(footer);
+        ModalCardHost.Child = stack;
+        ModalBackdrop.IsVisible = true;
+    }
 
     private void OpenContentExclusionsModal()
     {
@@ -6621,6 +6749,7 @@ public partial class MainWindow : Window
 
     internal void SetCenterContent(Control view)
     {
+        DetachPodcastAutoLoad();
         _updateVirtualizedDetailRows = null;
         CenterViewHost.Children.Clear();
         CenterViewHost.Children.Add(view);

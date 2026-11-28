@@ -873,7 +873,7 @@ public static class Win32TaskbarIconHelper
 
 public static class DynamicConfigService
 {
-    public const string CurrentAppVersion = "2.0.5";
+    public const string CurrentAppVersion = "2.0.6";
 
     public static void ApplyOverridesIfPresent(string dataDir)
     {

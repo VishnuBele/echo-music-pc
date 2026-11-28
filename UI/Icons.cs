@@ -12,6 +12,8 @@ public static class Icons
     public static readonly StreamGeometry Library = Parse("M4 6H2v14c0 1.1.9 2 2 2h14v-2H4V6zm16-4H8c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm-2 9h-3v3.5c0 1.38-1.12 2.5-2.5 2.5S10 15.88 10 14.5 11.12 12 12.5 12c.57 0 1.08.19 1.5.51V6h4v5z");
     public static readonly StreamGeometry HeartOutline = Parse("M16.5 3c-1.74 0-3.41.81-4.5 2.09C10.91 3.81 9.24 3 7.5 3 4.42 3 2 5.42 2 8.5c0 3.78 3.4 6.86 8.55 11.54L12 21.35l1.45-1.32C18.6 15.36 22 12.28 22 8.5 22 5.42 19.58 3 16.5 3zm-4.4 15.55l-.1.1-.1-.1C7.14 14.24 4 11.39 4 8.5 4 6.5 5.5 5 7.5 5c1.54 0 3.04.99 3.57 2.36h1.87C13.46 5.99 14.96 5 16.5 5c2 0 3.5 1.5 3.5 3.5 0 2.89-3.14 5.74-7.9 10.05z");
     public static readonly StreamGeometry HeartFilled = Parse("M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z");
+    public static readonly StreamGeometry ThumbDownOutline = Parse("M15 3H6c-.83 0-1.54.5-1.84 1.22l-3.02 7.05c-.09.23-.14.47-.14.73v2c0 1.1.9 2 2 2h6.31l-.95 4.57-.03.32c0 .41.17.79.44 1.06L9.83 23l6.59-6.59c.36-.36.58-.86.58-1.41V5c0-1.1-.9-2-2-2zM15 15l-4.34 4.34L11.77 14H4v-2l3-7h8v10zm4-12h4v12h-4z");
+    public static readonly StreamGeometry ThumbDownFilled = Parse("M15 3H6c-.83 0-1.54.5-1.84 1.22l-3.02 7.05c-.09.23-.14.47-.14.73v2c0 1.1.9 2 2 2h6.31l-.95 4.57-.03.32c0 .41.17.79.44 1.06L9.83 23l6.59-6.59c.36-.36.58-.86.58-1.41V5c0-1.1-.9-2-2-2zm4 0v12h4V3h-4z");
     public static readonly StreamGeometry Download = Parse("M5 20h14v-2H5v2zM19 9h-4V3H9v6H5l7 7 7-7z");
     public static readonly StreamGeometry CheckCircle = Parse("M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2 15l-5-5 1.41-1.41L10 14.17l7.59-7.59L19 8l-9 9z");
     public static readonly StreamGeometry Folder = Parse("M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z");
@@ -24,6 +26,7 @@ public static class Icons
     public static readonly StreamGeometry Warning = Parse("M12 2L22.5 21H1.5L12 2z");
     public static readonly StreamGeometry WarningMark = Parse("M11 7h2v8h-2zM11 17h2v2h-2z");
     public static readonly StreamGeometry ShieldCheck = Parse("M12 2 3.5 5v6.4c0 5.1 3.4 9.2 8.5 10.6 5.1-1.4 8.5-5.5 8.5-10.6V5L12 2zm0 2.2 6.5 2.3v4.9c0 3.9-2.5 7.2-6.5 8.5-4-1.3-6.5-4.6-6.5-8.5V6.5L12 4.2zm-1.1 10.6-2.3-2.3-1.4 1.4 3.7 3.7 6.1-6.1-1.4-1.4-4.7 4.7z");
+    public static readonly StreamGeometry Podcast = Parse("M12 3a3 3 0 0 0-3 3v5a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3zM5 10.5a7 7 0 0 0 6 6.93V21h2v-3.57a7 7 0 0 0 6-6.93v-0.5h-2v0.5a5 5 0 0 1-10 0v-0.5H5z");
     public static readonly StreamGeometry Waveform = Parse("M3 10h2v4H3v-4zm4-4h2v12H7V6zm4 2h2v8h-2V8zm4-5h2v18h-2V3zm4 7h2v4h-2v-4z");
     public static readonly StreamGeometry FastForward = Parse("M4 5v14l9-7-9-7zm10 0v14l9-7-9-7z");
     public static readonly StreamGeometry Play = Parse("M6.5 5v14l11-7z");

@@ -278,6 +278,12 @@
                   <TextBlock Text="Music Flow" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center"/>
                 </StackPanel>
               </Button>
+              <Button x:Name="NavPodcastsBtn" Classes="navItem">
+                <StackPanel Orientation="Horizontal" Spacing="14">
+                  <PathIcon Data="{x:Static ui:Icons.Podcast}" Width="17" Height="17"/>
+                  <TextBlock Text="Podcasts" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                </StackPanel>
+              </Button>
               <Button x:Name="NavLibraryBtn" Classes="navItem">
                 <StackPanel Orientation="Horizontal" Spacing="14">
                   <PathIcon Data="{x:Static ui:Icons.Library}" Width="17" Height="17"/>
@@ -518,7 +524,7 @@
         <Grid ColumnDefinitions="300,*,300">
 
           <!-- Left: 56x56 Art + Ellipsized Title/Artist + Like -->
-          <Grid Grid.Column="0" ColumnDefinitions="56,*,Auto,Auto" VerticalAlignment="Center">
+          <Grid Grid.Column="0" ColumnDefinitions="56,*,Auto,Auto,Auto" VerticalAlignment="Center">
             <Button Grid.Column="0" x:Name="NowArtExpandBtn" Classes="ghost" Padding="0" Width="56" Height="56" CornerRadius="6" ToolTip.Tip="Open Fullscreen Player (F)">
               <Border Width="56" Height="56" CornerRadius="6" ClipToBounds="True" Background="{DynamicResource BgCardBrush}">
                 <Image x:Name="NowPlayingArtImg" Stretch="UniformToFill" RenderOptions.BitmapInterpolationMode="HighQuality"/>
@@ -545,7 +551,10 @@
             <Button Grid.Column="2" x:Name="NowLikeBtn" Classes="ghost" Padding="7" VerticalAlignment="Center" ToolTip.Tip="Save to Liked Songs (L)">
               <PathIcon x:Name="NowLikeIcon" Data="{x:Static ui:Icons.HeartOutline}" Width="16" Height="16"/>
             </Button>
-            <Button Grid.Column="3" x:Name="NowMoreBtn" Classes="ghost" Padding="6" VerticalAlignment="Center" ToolTip.Tip="Song actions and content exclusions">
+            <Button Grid.Column="3" x:Name="NowDislikeBtn" Classes="ghost" Padding="6" VerticalAlignment="Center" ToolTip.Tip="Dislike this song">
+              <PathIcon x:Name="NowDislikeIcon" Data="{x:Static ui:Icons.ThumbDownOutline}" Width="16" Height="16"/>
+            </Button>
+            <Button Grid.Column="4" x:Name="NowMoreBtn" Classes="ghost" Padding="6" VerticalAlignment="Center" ToolTip.Tip="Song actions and content exclusions">
               <PathIcon Data="{x:Static ui:Icons.More}" Width="16" Height="16"/>
             </Button>
           </Grid>
@@ -672,6 +681,9 @@
                   </Button>
                   <Button x:Name="FsLikeBtn" Classes="ghost" Width="38" Height="38" Background="#26FFFFFF">
                     <PathIcon x:Name="FsLikeIcon" Data="{x:Static ui:Icons.HeartOutline}" Width="16" Height="16" Foreground="White"/>
+                  </Button>
+                  <Button x:Name="FsDislikeBtn" Classes="ghost" Width="38" Height="38" Background="#26FFFFFF" ToolTip.Tip="Dislike this song">
+                    <PathIcon x:Name="FsDislikeIcon" Data="{x:Static ui:Icons.ThumbDownOutline}" Width="16" Height="16" Foreground="White"/>
                   </Button>
                 </StackPanel>
               </Grid>
