@@ -207,7 +207,7 @@ Linux remains in Guest Mode. Windows-specific integrations, including Windows me
 
 ## Accounts, privacy and local data
 
-- **Guest Mode:** the core player does not require sign-in.
+- **Guest Mode:** the core player does not require user sign-in
 - **Podcast progress:** followed shows and episode resume positions are stored locally on this PC. Progress is not sent as YouTube watchtime and does not sync across devices.
 - **Disliked Songs:** the local dislike collection is saved with app data and can be reviewed or restored from the Disliked Songs interface.
 - **Spotify import:** public metadata is used; Echo Music does not request a Spotify password or Spotify OAuth credentials.
