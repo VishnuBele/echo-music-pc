@@ -15,17 +15,22 @@ SetCompressorDictSize 16
 
 !define APP_NAME "Echo Music"
 !define APP_EXE "EchoMusic.exe"
-!define APP_VERSION "2.0.6"
+!define APP_VERSION "2.0.7"
 !define APP_PUBLISHER "V!SHNU"
 !define APP_URL "https://github.com/VishnuBele/echo-music-pc"
-!define SOURCE_DIR "${__FILEDIR__}/.."
+!ifndef PATHSEP
+  !define PATHSEP "/"
+!endif
+!ifndef SOURCE_DIR
+  !define SOURCE_DIR "${__FILEDIR__}${PATHSEP}.."
+!endif
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\EchoMusic"
 
 !ifndef PUBLISH_DIR
   !define PUBLISH_DIR "${SOURCE_DIR}/publish-win-x64"
 !endif
 !ifndef OUT_FILE
-  !define OUT_FILE "${SOURCE_DIR}/../EchoMusic-Setup-v2.0.6-x64.exe"
+  !define OUT_FILE "${SOURCE_DIR}/../EchoMusic-Setup-v2.0.7-x64.exe"
 !endif
 !ifndef PAYLOAD_INCLUDE
   !error "PAYLOAD_INCLUDE must point to the generated per-file progress include"
@@ -47,11 +52,11 @@ BrandingText "${APP_NAME} v${APP_VERSION} - Native PC Edition"
 !define MUI_FONT "Segoe UI"
 !define MUI_FONT_SIZE 9
 
-!define MUI_ICON "${SOURCE_DIR}/Assets/echo.ico"
-!define MUI_UNICON "${SOURCE_DIR}/Assets/echo.ico"
-!define MUI_WELCOMEFINISHPAGE_BITMAP "${SOURCE_DIR}/installer/wizard.bmp"
+!define MUI_ICON "${SOURCE_DIR}${PATHSEP}Assets${PATHSEP}echo.ico"
+!define MUI_UNICON "${SOURCE_DIR}${PATHSEP}Assets${PATHSEP}echo.ico"
+!define MUI_WELCOMEFINISHPAGE_BITMAP "${SOURCE_DIR}${PATHSEP}installer${PATHSEP}wizard.bmp"
 !define MUI_HEADERIMAGE
-!define MUI_HEADERIMAGE_BITMAP "${SOURCE_DIR}/installer/header.bmp"
+!define MUI_HEADERIMAGE_BITMAP "${SOURCE_DIR}${PATHSEP}installer${PATHSEP}header.bmp"
 !define MUI_HEADERIMAGE_RIGHT
 !define MUI_ABORTWARNING
 
@@ -59,7 +64,7 @@ BrandingText "${APP_NAME} v${APP_VERSION} - Native PC Edition"
 !define MUI_WELCOMEPAGE_TITLE "Welcome to Echo Music for PC"
 !define MUI_WELCOMEPAGE_TEXT "This wizard will install Echo Music v${APP_VERSION} (Native 64-bit Windows Edition) on your computer.$\r$\n$\r$\nFeatures include ad-free Opus streaming, Echo Brain, synced lyrics, Music Flow, Music DNA, Spotify Import, a 10-band equalizer, and offline mode.$\r$\n$\r$\nThe Echo Music app and .NET runtime are bundled. Microsoft Edge WebView2 Runtime is required for embedded web content and is commonly available on current Windows PCs. Click Next to continue."
 !insertmacro MUI_PAGE_WELCOME
-!insertmacro MUI_PAGE_LICENSE "${SOURCE_DIR}/LICENSE.txt"
+!insertmacro MUI_PAGE_LICENSE "${SOURCE_DIR}${PATHSEP}LICENSE.txt"
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 
@@ -73,7 +78,7 @@ BrandingText "${APP_NAME} v${APP_VERSION} - Native PC Edition"
 !insertmacro MUI_LANGUAGE "English"
 
 ; PE Version Info
-VIProductVersion "2.0.6.0"
+VIProductVersion "2.0.7.0"
 VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductName" "${APP_NAME}"
 VIAddVersionKey /LANG=${LANG_ENGLISH} "CompanyName" "${APP_PUBLISHER}"
 VIAddVersionKey /LANG=${LANG_ENGLISH} "FileDescription" "${APP_NAME} Windows x64 Setup"

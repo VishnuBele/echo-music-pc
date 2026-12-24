@@ -35,20 +35,6 @@ public static class Program
             }
             catch { }
         };
-        // Network failures during background refreshes are transient, not fatal app failures.
-        // Walk arbitrary aggregate/inner chains safely; third-party exceptions can contain cycles.
-        TaskScheduler.UnobservedTaskException += (_, e) =>
-        {
-            if (!ContainsNetworkFailure(e.Exception)) return;
-            try
-            {
-                var logDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "EchoMusic");
-                Directory.CreateDirectory(logDir);
-                File.AppendAllText(Path.Combine(logDir, "crash.log"), $"[{DateTimeOffset.Now:O}] Ignored background network exception: {e.Exception.Message}\n\n");
-            }
-            catch { }
-            e.SetObserved();
-        };
 
         if (args.Contains("--selftest", StringComparer.OrdinalIgnoreCase))
         {
@@ -70,10 +56,29 @@ public static class Program
         }
         else
         {
-            // Single-instance check: forward opened audio files or focus existing window
+            // Forward immediately to an already-running instance (including an older build that
+            // only has the named pipe). The mutex below closes the startup race where two new
+            // launches could both miss the pipe before the first server was listening.
             if (SingleInstanceIpc.TryForwardArgsToRunningInstance(args))
                 return 0;
-            App.StartupFileArgs = args;
+            if (SingleInstanceIpc.TryAcquirePrimaryInstance())
+            {
+                App.StartupFileArgs = args;
+                try
+                {
+                    return BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
+                }
+                finally
+                {
+                    SingleInstanceIpc.ReleasePrimaryInstance();
+                }
+            }
+            for (int attempt = 0; attempt < 30; attempt++)
+            {
+                if (SingleInstanceIpc.TryForwardArgsToRunningInstance(args)) return 0;
+                Thread.Sleep(150);
+            }
+            return 0;
         }
 
         return BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
@@ -99,24 +104,6 @@ public static class Program
     }
 #endif
 
-    private static bool ContainsNetworkFailure(Exception root)
-    {
-        var seen = new HashSet<Exception>(ReferenceEqualityComparer.Instance);
-        var pending = new Stack<Exception>();
-        pending.Push(root);
-        while (pending.Count > 0)
-        {
-            var current = pending.Pop();
-            if (!seen.Add(current)) continue;
-            if (current is System.Net.Http.HttpRequestException or System.Net.Sockets.SocketException or System.Net.WebException or IOException)
-                return true;
-            if (current is AggregateException aggregate)
-                foreach (var inner in aggregate.InnerExceptions) pending.Push(inner);
-            if (current.InnerException is { } child) pending.Push(child);
-        }
-        return false;
-    }
-
     public static AppBuilder BuildAvaloniaApp()
         => AppBuilder.Configure<App>()
             .UsePlatformDetect()
@@ -125,7 +112,7 @@ public static class Program
 
     private static async Task<int> RunHeadlessSelfTestAsync()
     {
-        Console.WriteLine("=== Echo Music v2.0.6 Native Engine End-to-End Self-Test ===");
+        Console.WriteLine("=== Echo Music v2.0.7 Native Engine End-to-End Self-Test ===");
 
         var spotifyMatchProbe = MusicDnaAndExtras.PickSpotifyMatch(
             ("Safe Title", "Correct Artist", 200_000),
@@ -146,6 +133,204 @@ public static class Program
         bool legacyCoverDefaultPreserved = oldPlaylist?.CoverRoundness == 14;
         Console.WriteLine($"[playlist-cover-roundness] older playlist JSON keeps the legacy default radius={legacyCoverDefaultPreserved}");
         if (!legacyCoverDefaultPreserved) return 20;
+
+        string exclusionTestDir = Path.Combine(Path.GetTempPath(), "EchoMusicSelfTest-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var exclusionStore = new AppStore(exclusionTestDir);
+            exclusionStore.ContentExclusions.Add(new ContentExclusion { Kind = "track", Id = "original-alfaaz-id", Name = "Alfaaz" });
+            exclusionStore.ContentExclusions.Add(new ContentExclusion { Kind = "artist", Id = "hamza-id", Name = "Hamza Malik" });
+            bool excludedByTitleWithOtherId = exclusionStore.IsTrackExcluded(new TrackItem
+            {
+                Id = "different-upload-id", Title = "  Alfaaz  ", Artists = new() { new ArtistRef { Name = "Some Other Artist" } },
+            });
+            bool excludedByArtistInsideCombinedLabel = exclusionStore.IsTrackExcluded(new TrackItem
+            {
+                Id = "another-upload-id", Title = "Unrelated Title", Artists = new() { new ArtistRef { Id = "other-artist-id", Name = "Hamza Malik & Zain Zohaib" } },
+            });
+            exclusionStore.ContentExclusions.Add(new ContentExclusion { Kind = "artist", Id = "duo-id", Name = "Combined Duo & Friend" });
+            bool excludedBySplitArtistFromCombinedBlock = exclusionStore.IsTrackExcluded(new TrackItem
+            {
+                Id = "split-upload-id", Title = "Another Title", Artists = new() { new ArtistRef { Id = "friend-id", Name = "Friend" } },
+            });
+            bool unrelatedTrackAllowed = !exclusionStore.IsTrackExcluded(new TrackItem
+            {
+                Id = "safe-id", Title = "Safe Song", Artists = new() { new ArtistRef { Id = "safe-artist", Name = "Someone Else" } },
+            });
+            bool suggestionExcluded = exclusionStore.IsSearchSuggestionExcluded("Alfaaz Hamza Malik")
+                && !exclusionStore.IsSearchSuggestionExcluded("Unrelated Artist");
+            Console.WriteLine($"[content-exclusions] title/alternate-id={excludedByTitleWithOtherId}, combined-artist={excludedByArtistInsideCombinedLabel}, split-from-combined={excludedBySplitArtistFromCombinedBlock}, unrelated-allowed={unrelatedTrackAllowed}, suggestions={suggestionExcluded}");
+            if (!excludedByTitleWithOtherId || !excludedByArtistInsideCombinedLabel || !excludedBySplitArtistFromCombinedBlock || !unrelatedTrackAllowed || !suggestionExcluded) return 51;
+
+            var syncPlaylist = new LocalPlaylist
+            {
+                Id = "pl-selftest", Name = "Ufff", Source = "Spotify",
+                SourceUrl = "https://open.spotify.com/playlist/abc123",
+                Tracks = new()
+                {
+                    new() { Id = "keep-id", Title = "Keep Song", Artists = new() { new ArtistRef { Name = "Artist" } } },
+                    new() { Id = "removed-id", Title = "Same Song Name", Artists = new() { new ArtistRef { Name = "Artist" } } },
+                    new() { Id = "manual-same-name", Title = "Same Song Name", Artists = new() { new ArtistRef { Name = "Artist" } }, IsManualAddition = true },
+                    new() { Id = "local-id", Title = "Local File", LocalFilePath = "/tmp/selftest.mp3" },
+                },
+            };
+            var freshTracks = new List<TrackItem>
+            {
+                new() { Id = "keep-id", Title = "Keep Song (Updated)", Artists = new() { new ArtistRef { Name = "Artist" } } },
+                new() { Id = "added-id", Title = "New Song", Artists = new() { new ArtistRef { Name = "Artist" } } },
+            };
+            var syncResult = PlaylistSyncService.ApplyRefresh(syncPlaylist, freshTracks);
+            bool mergeCorrect = syncResult.Success && syncResult.Added == 1 && syncResult.Removed == 1
+                && syncPlaylist.Tracks.Select(t => t.Id).SequenceEqual(new[] { "keep-id", "manual-same-name", "local-id", "added-id" })
+                && syncPlaylist.Tracks[0].Title == "Keep Song (Updated)"
+                && syncPlaylist.Tracks[1].IsManualAddition && syncPlaylist.Tracks[1].Title == "Same Song Name";
+            bool spotifySourceCorrect = PlaylistSyncService.ResolveSourceUrl(syncPlaylist) == "https://open.spotify.com/playlist/abc123";
+            var legacyYouTubePlaylist = new LocalPlaylist
+            {
+                Id = "pl-yt-legacy", Source = "YouTube Music",
+                Tracks = new() { new() { Id = "yt-track", PlaylistId = "VLPL1234567890" } },
+            };
+            bool legacyYouTubeSourceRecovered = PlaylistSyncService.ResolveSourceUrl(legacyYouTubePlaylist) == "https://music.youtube.com/playlist?list=PL1234567890";
+            var legacySpotifySnapshot = new LocalPlaylist
+            {
+                Id = "pl-legacy-spotify-album", Source = "Spotify", SpotifySourceId = "4aawyAB9vmqN3uQ7FjRGTy",
+            };
+            var legacySpotifyPlaylist = new LocalPlaylist
+            {
+                Id = "pl-legacy-spotify-playlist", Source = "Spotify", SpotifySourceId = "37i9dQZF1DXcBWIGoYBM5M",
+            };
+            bool legacySnapshotNotSyncable = !PlaylistSyncService.CanSync(legacySpotifySnapshot)
+                && PlaylistSyncService.NeedsLegacySpotifyClassification(legacySpotifySnapshot);
+            bool legacySnapshotSkipped = PlaylistSyncService.ApplyLegacySpotifyClassification(legacySpotifySnapshot, false)
+                && !PlaylistSyncService.CanSync(legacySpotifySnapshot)
+                && legacySpotifySnapshot.SpotifySourceId.Length == 0;
+            bool legacyPlaylistRecovered = PlaylistSyncService.ApplyLegacySpotifyClassification(legacySpotifyPlaylist, true)
+                && PlaylistSyncService.CanSync(legacySpotifyPlaylist)
+                && PlaylistSyncService.ResolveSourceUrl(legacySpotifyPlaylist) == "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M";
+            bool echoPlaylistNotSyncable = !PlaylistSyncService.CanSync(new LocalPlaylist { Id = "pl-echo", Source = "Local" });
+            var autoSyncDefaultPlaylist = new LocalPlaylist { Id = "pl-auto", Name = "Auto", Source = "Spotify", SourceUrl = "https://open.spotify.com/playlist/auto" };
+            var oldJsonPlaylist = System.Text.Json.JsonSerializer.Deserialize<LocalPlaylist>("{\"Id\":\"old\",\"Name\":\"Old\",\"Source\":\"Spotify\",\"SourceUrl\":\"https://open.spotify.com/playlist/old\"}");
+            bool autoSyncDefaultOn = autoSyncDefaultPlaylist.AutoSync && PlaylistSyncService.ShouldAutoSync(autoSyncDefaultPlaylist)
+                && oldJsonPlaylist is { AutoSync: true } && PlaylistSyncService.ShouldAutoSync(oldJsonPlaylist);
+            autoSyncDefaultPlaylist.AutoSync = false;
+            bool autoSyncOffRespected = !PlaylistSyncService.ShouldAutoSync(autoSyncDefaultPlaylist) && PlaylistSyncService.CanSync(autoSyncDefaultPlaylist);
+            Console.WriteLine($"[playlist-sync-merge] added/removed/keep-manual-local={mergeCorrect}, spotify-url={spotifySourceCorrect}, legacy-spotify-snapshot-skip={legacySnapshotNotSyncable && legacySnapshotSkipped}, legacy-spotify-playlist-recovery={legacyPlaylistRecovered}, legacy-ytm-recovery={legacyYouTubeSourceRecovered}, echo-not-syncable={echoPlaylistNotSyncable}, auto-sync-default={autoSyncDefaultOn}, auto-sync-off={autoSyncOffRespected}");
+            if (!mergeCorrect || !spotifySourceCorrect || !legacySnapshotNotSyncable || !legacySnapshotSkipped || !legacyPlaylistRecovered || !legacyYouTubeSourceRecovered || !echoPlaylistNotSyncable || !autoSyncDefaultOn || !autoSyncOffRespected) return 52;
+
+            var bestPartHeat = new Heatmap(2_000,
+                Enumerable.Range(0, 60).Select(i => i == 20 ? 1.0f : 0.25f).ToList());
+            long? bestPartPeak = BestPart.PeakMs(bestPartHeat, 120_000);
+            bool bestPartPeakCorrect = bestPartPeak is 36_000;
+            var bestPartLines = new List<BestPartLyricLine>
+            {
+                new(8_000, "First line"),
+                new(42_000, "Chorus line"),
+                new(48_000, "Another line"),
+                new(55_000, "Chorus line"),
+            };
+            bool bestPartLyricsFallback = BestPart.PickStartMs(null, bestPartLines, 120_000) is 41_750;
+            string heatMarkers = string.Join(",", Enumerable.Range(0, 10).Select(i =>
+                $"{{\"startMillis\":\"{i * 2000}\",\"durationMillis\":\"2000\",\"intensityScoreNormalized\":\"{(0.1 + i * 0.05).ToString("0.00", System.Globalization.CultureInfo.InvariantCulture)}\"}}"));
+            var parsedHeat = BestPart.ParseHeatmap(System.Text.Json.Nodes.JsonNode.Parse(
+                $"{{\"answer\":{{\"macroMarkersListEntity\":{{\"markersList\":{{\"markerType\":\"MARKER_TYPE_HEATMAP\",\"markers\":[{heatMarkers}]}}}}}}}}"));
+            bool bestPartParserCorrect = parsedHeat is { SegmentMs: 2_000, Intensity.Count: 10 };
+            Console.WriteLine($"[best-part] heatmap-peak={bestPartPeakCorrect}, lyrics-fallback={bestPartLyricsFallback}, parser={bestPartParserCorrect}");
+            if (!bestPartPeakCorrect || !bestPartLyricsFallback || !bestPartParserCorrect) return 54;
+
+            var podcastShowFixture = System.Text.Json.Nodes.JsonNode.Parse("""
+            {
+              "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                  "tabs": [
+                    {
+                      "tabRenderer": {
+                        "content": {
+                          "sectionListRenderer": {
+                            "contents": [
+                              {
+                                "musicResponsiveHeaderRenderer": {
+                                  "title": { "runs": [{ "text": "Ambient Talk" }] },
+                                  "description": { "musicDescriptionShelfRenderer": { "description": { "runs": [
+                                    { "text": "Quiet music, quietly " },
+                                    { "text": "discussed", "navigationEndpoint": { "urlEndpoint": { "url": "https://example.test" } } }
+                                  ] } } },
+                                  "thumbnail": { "musicThumbnailRenderer": { "thumbnail": { "thumbnails": [
+                                    { "url": "https://img.test/show-small" },
+                                    { "url": "https://img.test/show" }
+                                  ] } } }
+                                }
+                              }
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  ],
+                  "secondaryContents": {
+                    "sectionListRenderer": {
+                      "contents": [
+                        {
+                          "musicShelfRenderer": {
+                            "contents": [
+                              {
+                                "musicMultiRowListItemRenderer": {
+                                  "title": { "runs": [{ "text": "Episode Two" }] },
+                                  "subtitle": { "runs": [{ "text": "May 13" }] },
+                                  "onTap": { "watchEndpoint": { "videoId": "ep-2", "watchEndpointMusicSupportedConfigs": { "watchEndpointMusicConfig": { "musicVideoType": "MUSIC_VIDEO_TYPE_PODCAST_EPISODE" } } } },
+                                  "playbackProgress": { "musicPlaybackProgressRenderer": { "durationText": { "runs": [{ "text": " • " }, { "text": "1 hr 30 min" }] } } }
+                                }
+                              },
+                              {
+                                "musicMultiRowListItemRenderer": {
+                                  "title": { "runs": [{ "text": "Episode One" }] },
+                                  "subtitle": { "runs": [{ "text": "May 6" }] },
+                                  "onTap": { "watchEndpoint": { "videoId": "ep-1", "watchEndpointMusicSupportedConfigs": { "watchEndpointMusicConfig": { "musicVideoType": "MUSIC_VIDEO_TYPE_PODCAST_EPISODE" } } } },
+                                  "playbackProgress": { "musicPlaybackProgressRenderer": { "durationText": { "runs": [{ "text": " • " }, { "text": "42 min" }] } } }
+                                }
+                              }
+                            ],
+                            "continuations": [{ "nextContinuationData": { "continuation": "show-more" } }]
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+            """);
+            var parsedPodcastShow = InnertubeParsers.ParsePodcastPage(podcastShowFixture);
+            bool podcastShowCorrect = parsedPodcastShow.Kind == "podcast" && parsedPodcastShow.Title == "Ambient Talk"
+                && parsedPodcastShow.Thumbnail == "https://img.test/show"
+                && parsedPodcastShow.Description.Contains("Quiet music", StringComparison.Ordinal)
+                && !parsedPodcastShow.Description.Contains("example.test", StringComparison.Ordinal)
+                && parsedPodcastShow.Tracks.Select(t => t.Id).SequenceEqual(new[] { "ep-2", "ep-1" })
+                && parsedPodcastShow.Tracks.All(t => t.IsEpisode && t.Artists.FirstOrDefault()?.Name == "Ambient Talk")
+                && parsedPodcastShow.Tracks[0].DurationSeconds == 5400 && parsedPodcastShow.Tracks[1].DurationSeconds == 2520
+                && parsedPodcastShow.Continuation == "show-more";
+            var podcastSearchFixture = System.Text.Json.Nodes.JsonNode.Parse("""
+            {"contents":[{"musicShelfRenderer":{"contents":[{"musicTwoRowItemRenderer":{
+              "title":{"runs":[{"text":"Ambient Talk"}]},"subtitle":{"runs":[{"text":"Podcast"}]},
+              "navigationEndpoint":{"browseEndpoint":{"browseId":"MPSPPLambient"}},
+              "thumbnailRenderer":{"musicThumbnailRenderer":{"thumbnail":{"thumbnails":[{"url":"https://img.test/show"}]}}}
+            }}]}}]}
+            """);
+            var parsedPodcastCards = InnertubeParsers.ParsePodcastSearchItems(podcastSearchFixture);
+            bool podcastCardCorrect = parsedPodcastCards.Cards.Any(c => c.Kind == "podcast" && c.Id == "MPSPPLambient" && c.Title == "Ambient Talk");
+            Console.WriteLine($"[podcasts] show-episodes={podcastShowCorrect}, search-cards={podcastCardCorrect}");
+            if (!podcastShowCorrect || !podcastCardCorrect) return 55;
+
+            exclusionStore.Settings.ReverbMix = 0.95;
+            exclusionStore.SaveNow();
+            var reloadedStore = new AppStore(exclusionTestDir);
+            bool reverbClampedAtLoad = Math.Abs(reloadedStore.Settings.ReverbMix - 0.65) < 0.0001;
+            Console.WriteLine($"[reverb-cap] saved 95% reverb reloads clamped to 65%={reverbClampedAtLoad}");
+            if (!reverbClampedAtLoad) return 53;
+        }
+        finally
+        {
+            try { Directory.Delete(exclusionTestDir, recursive: true); } catch { }
+        }
 
         string upgradedCurrentArt = InnertubeParsers.UpgradeThumb("https://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg", 1200);
         bool currentArtPrefersMaxResolution = upgradedCurrentArt.EndsWith("/maxresdefault.jpg", StringComparison.OrdinalIgnoreCase);

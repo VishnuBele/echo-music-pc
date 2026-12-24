@@ -60,16 +60,32 @@ public static class YouTubeClients
         OsName: "Android", OsVersion: "12", DeviceMake: "Oculus", DeviceModel: "Quest 3", AndroidSdk: "32"
     );
 
+    // Current pins from the official Echo mobile client catalog (EchoMusicApp/Echo-Music).
+    // 21.29.1 returned ciphered-only formats; 21.03.x again returns direct audio URLs.
     public static ClientSpec IpadOs { get; set; } = new(
-        "IOS", "21.29.1", "5",
-        "com.google.ios.youtube/21.29.1 (iPad7,6; U; CPU iPadOS 18_5 like Mac OS X;)",
-        OsName: "iPadOS", OsVersion: "18.5.22F76", DeviceMake: "Apple", DeviceModel: "iPad7,6"
+        "IOS", "21.03.3", "5",
+        "com.google.ios.youtube/21.03.3 (iPad7,6; U; CPU iPadOS 17_7_10 like Mac OS X; en-US)",
+        OsName: "iPadOS", OsVersion: "17.7.10.21H450", DeviceMake: "Apple", DeviceModel: "iPad7,6"
     );
 
     public static ClientSpec Ios { get; set; } = new(
-        "IOS", "21.29.1", "5",
-        "com.google.ios.youtube/21.29.1 (iPhone16,2; U; CPU iOS 18_5 like Mac OS X;)",
-        OsName: "iPhone", OsVersion: "18.5.22F76", DeviceMake: "Apple", DeviceModel: "iPhone16,2"
+        "IOS", "21.03.1", "5",
+        "com.google.ios.youtube/21.03.1 (iPhone16,2; U; CPU iOS 18_2 like Mac OS X;)",
+        OsVersion: "18.2.22C152"
+    );
+
+    // Login-free client that plays kid / age-restricted / podcast items other profiles refuse.
+    // It only exposes MP4/AAC (no WebM), so Windows Media Foundation decodes it.
+    public static ClientSpec IosProducer { get; set; } = new(
+        "IOS_PRODUCER", "0.147.945", "92",
+        "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+        OsName: "iPhone", OsVersion: "18.3.2.22D82", DeviceMake: "Apple", DeviceModel: "iPhone16,2"
+    );
+
+    // Whole-file WebM/Opus fallback used by the official mobile cascade for some kid videos.
+    public static ClientSpec AndroidTestSuite { get; set; } = new(
+        "ANDROID_TESTSUITE", "1.9", "30",
+        "com.google.android.youtube/1.9 (Linux; U; Android 12) gzip"
     );
 
     public static readonly IReadOnlyDictionary<string, string> SearchFilterParams = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
@@ -79,8 +95,6 @@ public static class YouTubeClients
         ["albums"] = "EgWKAQIYAWoKEAkQChAFEAMQBA%3D%3D",
         ["artists"] = "EgWKAQIgAWoKEAkQChAFEAMQBA%3D%3D",
         ["playlists"] = "EgeKAQQoADgBagwQDhAKEAMQBRAJEAQ%3D",
-        ["podcasts"] = "EgWKAQJQAWoKEAkQBRAKEAMQBA%3D%3D",
-        ["episodes"] = "EgWKAQJIAWoKEAkQBRAKEAMQBA%3D%3D",
     };
 }
 
@@ -310,8 +324,6 @@ public sealed class InnerTubeClient
             await EnsureVisitorDataAsync(false, ct);
 
         var useLogin = allowLogin && spec.LoginSupported && IsSignedIn;
-        body["context"] = BuildContext(spec, useLogin);
-        var jsonPayload = body.ToJsonString();
 
         var url = $"{YouTubeClients.Origin}/youtubei/v1/{endpoint}?prettyPrint=false"
                   + (string.IsNullOrEmpty(queryExtra) ? "" : $"&{queryExtra}");
@@ -321,6 +333,8 @@ public sealed class InnerTubeClient
         {
             try
             {
+                body["context"] = BuildContext(spec, useLogin);
+                var jsonPayload = body.ToJsonString();
                 using var req = new HttpRequestMessage(HttpMethod.Post, url)
                 {
                     Content = new StringContent(jsonPayload, Encoding.UTF8, "application/json")
@@ -359,6 +373,16 @@ public sealed class InnerTubeClient
                 {
                     lastErr = new HttpRequestException($"HTTP {(int)res.StatusCode} on {endpoint}");
                     await Task.Delay(350 * (attempt + 1), ct);
+                    continue;
+                }
+                if (res.StatusCode == HttpStatusCode.Forbidden)
+                {
+                    lastErr = new HttpRequestException($"HTTP {(int)res.StatusCode} on {endpoint}");
+                    // A stale sign-in cookie or visitor id can make YouTube answer 403.
+                    // Retry anonymously first, then with a fresh visitor id, with backoff.
+                    if (useLogin) useLogin = false;
+                    else await EnsureVisitorDataAsync(true, ct);
+                    if (attempt < 2) await Task.Delay(800 * (attempt + 1), ct);
                     continue;
                 }
                 res.EnsureSuccessStatusCode();
@@ -592,38 +616,100 @@ public sealed class InnerTubeClient
         return page;
     }
 
-    public async Task<PodcastDiscoveryResult> GetPodcastDiscoveryAsync(CancellationToken ct = default)
+    public async Task<HomeFeedResult> GetPodcastsAsync(CancellationToken ct = default)
     {
-        var homeRoot = await PostAsync("browse", new JsonObject { ["browseId"] = "FEmusic_home" }, ct: ct);
-        var home = InnertubeParsers.ParseHome(homeRoot, includePodcastChip: true);
-        var chip = home.MoodChips.FirstOrDefault(c => c.Title.Contains("podcast", StringComparison.OrdinalIgnoreCase));
-        string browseId = chip?.BrowseId ?? "FEmusic_home";
-        var body = new JsonObject { ["browseId"] = browseId };
-        if (!string.IsNullOrWhiteSpace(chip?.Params)) body["params"] = chip.Params;
-        var root = await PostAsync("browse", body, ct: ct);
-        return new PodcastDiscoveryResult
+        try
         {
-            Sections = InnertubeParsers.ParseShelves(root),
-            Episodes = InnertubeParsers.ParsePodcastEpisodes(root),
-            Shows = InnertubeParsers.ParsePodcastShows(root),
-            Continuation = InnertubeParsers.FindSectionContinuation(root),
-        };
+            var root = await PostAsync("browse", new JsonObject { ["browseId"] = "FEmusic_podcasts" }, ct: ct);
+            var direct = InnertubeParsers.ParsePodcastsPage(root);
+            if (direct.Shelves.Count > 0) return direct;
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.NotFound) { }
+
+        try
+        {
+            var root = await PostAsync("browse", new JsonObject
+            {
+                ["browseId"] = "FEmusic_home",
+                ["params"] = "ggMGSgQIDBAD",
+            }, ct: ct);
+            var home = InnertubeParsers.ParsePodcastsPage(root);
+            if (home.Shelves.Count > 0) return home;
+        }
+        catch (HttpRequestException) { }
+
+        Exception? showsErr = null, episodesErr = null;
+        var shows = new List<MediaCardItem>();
+        var episodes = new List<TrackItem>();
+        try
+        {
+            var showRoot = await PostAsync("search", new JsonObject
+            {
+                ["query"] = "podcasts",
+                ["params"] = "EgWKAQJQAWoSEBEQEBAFEAMQBBAKEBUQCRAO",
+            }, ct: ct);
+            shows = InnertubeParsers.ParsePodcastSearchItems(showRoot).Cards;
+        }
+        catch (Exception ex) { showsErr = ex; }
+        try
+        {
+            var episodeRoot = await PostAsync("search", new JsonObject
+            {
+                ["query"] = "podcasts",
+                ["params"] = "EgWKAQJIAWoSEBEQEBAFEAMQBBAKEBUQCRAO",
+            }, ct: ct);
+            episodes = InnertubeParsers.ParsePodcastSearchItems(episodeRoot).Tracks;
+        }
+        catch (Exception ex) { episodesErr = ex; }
+
+        var shelves = new List<ShelfSection>();
+        if (shows.Count > 0)
+            shelves.Add(new ShelfSection { Title = "Popular shows", Cards = shows.Take(24).ToList() });
+        if (episodes.Count > 0)
+            shelves.Add(new ShelfSection { Title = "Popular episodes", Tracks = episodes.Take(24).ToList() });
+        if (shelves.Count == 0 && showsErr is not null && episodesErr is not null)
+            throw showsErr;
+        return new HomeFeedResult { Shelves = shelves };
     }
 
-    public async Task<PodcastDiscoveryResult> GetPodcastContinuationAsync(string continuation, CancellationToken ct = default)
+    public async Task<HomeFeedResult> ContinuePodcastsAsync(string continuation, CancellationToken ct = default)
     {
-        string enc = Uri.EscapeDataString(continuation);
-        var root = await PostAsync("browse", new JsonObject(), queryExtra: $"ctoken={enc}&continuation={enc}&type=next", ct: ct);
-        return new PodcastDiscoveryResult { Sections = InnertubeParsers.ParseShelves(root), Episodes = InnertubeParsers.ParsePodcastEpisodes(root), Shows = InnertubeParsers.ParsePodcastShows(root), Continuation = InnertubeParsers.FindSectionContinuation(root) };
+        var encoded = Uri.EscapeDataString(continuation);
+        var root = await PostAsync("browse", new JsonObject(),
+            queryExtra: $"ctoken={encoded}&continuation={encoded}&type=next", ct: ct);
+        return InnertubeParsers.ParsePodcastsPage(root);
     }
 
-    public async Task<PodcastDiscoveryResult> GetPodcastShowAsync(string browseId, string? browseParams = null, CancellationToken ct = default)
+    public async Task<DetailPageResult> GetPodcastAsync(string showId, CancellationToken ct = default)
     {
-        var body = new JsonObject { ["browseId"] = browseId };
-        if (!string.IsNullOrWhiteSpace(browseParams)) body["params"] = browseParams;
-        var root = await PostAsync("browse", body, ct: ct);
-        var show = new MediaCardItem { Id = browseId, Kind = "podcast", Title = InnertubeParsers.ExtractAnyHeaderTitle(root) ?? "Podcast", Params = browseParams };
-        return new PodcastDiscoveryResult { Episodes = InnertubeParsers.ParsePodcastEpisodes(root, show), Shows = new() { show }, Sections = InnertubeParsers.ParseShelves(root), Continuation = InnertubeParsers.FindSectionContinuation(root) };
+        if (!showId.StartsWith("MPSP", StringComparison.Ordinal))
+            throw new InvalidOperationException("This is not a valid podcast show link.");
+        var root = await PostAsync("browse", new JsonObject { ["browseId"] = showId }, ct: ct);
+        var page = InnertubeParsers.ParsePodcastPage(root);
+        page.Id = showId;
+        if (!string.IsNullOrEmpty(page.Continuation))
+        {
+            try
+            {
+                var more = await ContinuePodcastAsync(page.Continuation, ct);
+                var existing = new HashSet<string>(page.Tracks.Select(t => t.Id), StringComparer.Ordinal);
+                foreach (var track in more.Tracks)
+                    if (existing.Add(track.Id)) page.Tracks.Add(track);
+                page.Continuation = more.Continuation;
+            }
+            catch { }
+        }
+        return page;
+    }
+
+    public async Task<DetailPageResult> ContinuePodcastAsync(string continuation, CancellationToken ct = default)
+    {
+        var encoded = Uri.EscapeDataString(continuation);
+        var root = await PostAsync("browse", new JsonObject(),
+            queryExtra: $"ctoken={encoded}&continuation={encoded}&type=next", ct: ct);
+        var page = InnertubeParsers.ParsePodcastPage(root);
+        page.Kind = "podcast";
+        return page;
     }
 
     public async Task<List<ShelfSection>> GetMoodAndGenresAsync(CancellationToken ct = default)

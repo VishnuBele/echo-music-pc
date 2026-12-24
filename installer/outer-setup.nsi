@@ -16,17 +16,22 @@ SilentUninstall silent
   !error "OUT_FILE is required"
 !endif
 
-!define SOURCE_DIR "${__FILEDIR__}/.."
+!ifndef PATHSEP
+  !define PATHSEP "/"
+!endif
+!ifndef SOURCE_DIR
+  !define SOURCE_DIR "${__FILEDIR__}${PATHSEP}.."
+!endif
 
 Name "Echo Music Setup"
-Icon "${SOURCE_DIR}/Assets/echo.ico"
+Icon "${SOURCE_DIR}${PATHSEP}Assets${PATHSEP}echo.ico"
 OutFile "${OUT_FILE}"
 
 Section
   System::Call 'kernel32::GetCurrentProcessId() i .r0'
-  StrCpy $INSTDIR "$TEMP\EchoMusicSetup-v2.0.6-$0"
+  StrCpy $INSTDIR "$TEMP\EchoMusicSetup-v2.0.7-$0"
   SetOutPath "$INSTDIR"
-  File /r "${CUSTOM_SETUP_DIR}\*.*"
+  File /r "${CUSTOM_SETUP_DIR}${PATHSEP}*.*"
   File /oname=EchoMusic-CoreSetup.exe "${CORE_SETUP}"
   ExecWait '"$INSTDIR\EchoMusicSetup.exe"'
   RMDir /r "$INSTDIR"

@@ -14,13 +14,15 @@ public sealed class ResolvedStreamResult
 
 public sealed class StreamResolver
 {
-    // Mirror the Android playback order: full-file clients first, preview-only profiles last.
+    // Mirror the official mobile playback order: full-file clients first, preview-only profiles last.
     private static ClientSpec[] GetCascade() => new[]
     {
         YouTubeClients.VisionOs,
         YouTubeClients.AndroidVr,
         YouTubeClients.TvHtml5,
         YouTubeClients.AndroidVrLegacy,
+        YouTubeClients.AndroidTestSuite,
+        YouTubeClients.IosProducer,
         YouTubeClients.IpadOs,
         YouTubeClients.Ios,
     };
@@ -97,6 +99,10 @@ public sealed class StreamResolver
             var client = cascade[idx];
             bool isPreviewCappedClient = client.Name is "IOS" or "IPADOS"
                 || (client.Name == "ANDROID_VR" && client.Version == YouTubeClients.AndroidVrLegacy.Version);
+            // Windows has the full-file IOS_PRODUCER AAC stream, so never race a ~1 MiB preview
+            // stream there: a preview deck can win the codec race and die about a minute in.
+            // Linux has no AAC decoder, so it keeps the preview clients as a last resort.
+            if (isPreviewCappedClient && OperatingSystem.IsWindows()) continue;
             try
             {
                 var root = await _yt.GetPlayerRawAsync(videoId, client, ct);

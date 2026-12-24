@@ -6,10 +6,20 @@ PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 BUILD_ROOT="${BUILD_ROOT:-${TMPDIR:-/tmp}/echomusic-build}"
 PUBLISH_DIR="${PUBLISH_DIR:-$BUILD_ROOT/publish-win-x64}"
 SETUP_UI_DIR="$BUILD_ROOT/publish-custom-setup"
-CORE_SETUP="$BUILD_ROOT/EchoMusic-CoreSetup-v2.0.6.exe"
-OUT_EXE="${OUT_EXE:-$HOME/EchoMusic-Setup-v2.0.6-x64.exe}"
+CORE_SETUP="$BUILD_ROOT/EchoMusic-CoreSetup-v2.0.7.exe"
+OUT_EXE="${OUT_EXE:-$HOME/EchoMusic-Setup-v2.0.7-x64.exe}"
 DOTNET_BIN="${DOTNET_BIN:-dotnet}"
 SIGNTOOL_BIN="${SIGNTOOL_BIN:-signtool}"
+
+# NSIS on Windows only accepts backslash separators for drive-letter paths, so pass
+# native paths to makensis (on Linux/macOS these helpers are a no-op).
+if command -v cygpath >/dev/null 2>&1; then
+  PATHSEP='\'
+  native_path() { cygpath -w "$1"; }
+else
+  PATHSEP='/'
+  native_path() { printf '%s\n' "$1"; }
+fi
 
 rm -rf "$PUBLISH_DIR" "$SETUP_UI_DIR" "$BUILD_ROOT/obj" "$BUILD_ROOT/bin" \
   "$BUILD_ROOT/setup-ui-obj" "$BUILD_ROOT/setup-ui-bin" "$CORE_SETUP"
@@ -53,7 +63,7 @@ total=0
 for rel, source, size in files:
     dest_dir=rel.parent.as_posix()
     nsis_dir='$INSTDIR' if dest_dir == '.' else '$INSTDIR\\' + dest_dir.replace('/', '\\')
-    source_text=source.resolve().as_posix()
+    source_text=str(source.resolve())
     if '"' in source_text or '"' in rel.name or '$' in source_text:
         raise SystemExit(f'Unexpected NSIS-special character in path: {source_text}')
     lines.append(f'  SetOutPath "{nsis_dir}"')
@@ -70,7 +80,7 @@ print(f'Generated payload manifest: {len(files)} files, {total:,} bytes')
 PY
 
 # Build the full offline installation engine. The user-facing Avalonia setup launches this silently.
-makensis -DPUBLISH_DIR="$PUBLISH_DIR" -DPAYLOAD_INCLUDE="$PAYLOAD_INCLUDE" -DOUT_FILE="$CORE_SETUP" "$SCRIPT_DIR/echo-setup.nsi"
+makensis -DPUBLISH_DIR="$(native_path "$PUBLISH_DIR")" -DPAYLOAD_INCLUDE="$(native_path "$PAYLOAD_INCLUDE")" -DOUT_FILE="$(native_path "$CORE_SETUP")" -DSOURCE_DIR="$(native_path "$PROJECT_DIR")" -DPATHSEP="$PATHSEP" "$SCRIPT_DIR/echo-setup.nsi"
 
 sign_binary() {
   local target="$1"
@@ -105,7 +115,7 @@ fi
 [[ -f "$SETUP_UI_DIR/EchoMusicSetup.exe" ]] || { echo "Custom installer UI was not produced: $SETUP_UI_DIR/EchoMusicSetup.exe" >&2; exit 3; }
 cp "$PAYLOAD_BYTES_FILE" "$SETUP_UI_DIR/install-payload-bytes.txt"
 mkdir -p "$(dirname "$OUT_EXE")"
-makensis -DCUSTOM_SETUP_DIR="$SETUP_UI_DIR" -DCORE_SETUP="$CORE_SETUP" -DOUT_FILE="$OUT_EXE" "$SCRIPT_DIR/outer-setup.nsi"
+makensis -DCUSTOM_SETUP_DIR="$(native_path "$SETUP_UI_DIR")" -DCORE_SETUP="$(native_path "$CORE_SETUP")" -DOUT_FILE="$(native_path "$OUT_EXE")" -DSOURCE_DIR="$(native_path "$PROJECT_DIR")" -DPATHSEP="$PATHSEP" "$SCRIPT_DIR/outer-setup.nsi"
 if [[ -n "${SIGN_CERT_FILE:-}" ]]; then sign_binary "$OUT_EXE"; fi
 if [[ -z "${SIGN_CERT_FILE:-}" ]]; then
   echo "No trusted Authenticode certificate was configured. The custom installer UI is still unsigned; SmartScreen or antivirus reputation warnings may occur."

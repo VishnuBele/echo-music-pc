@@ -293,7 +293,7 @@ public static class InnertubeParsers
         return result;
     }
 
-    public static TrackItem? ParseResponsiveTrack(JsonObject? item, bool allowVideoChartRows = false, bool allowPodcastEpisodes = false)
+    public static TrackItem? ParseResponsiveTrack(JsonObject? item, bool allowVideoChartRows = false)
     {
         if (item is null) return null;
         var cols = item["flexColumns"] as JsonArray;
@@ -323,15 +323,18 @@ public static class InnertubeParsers
             : "";
 
         var parts = SplitRuns(col1);
-        // Podcast episodes stay excluded from ordinary music/search parsing; the podcast flow opts in explicitly.
-        var rawItemJson = item.ToJsonString();
-        bool podcastEpisode = rawItemJson.Contains("MUSIC_VIDEO_TYPE_PODCAST_EPISODE", StringComparison.Ordinal)
-            || parts.Any(p => p.Name.Equals("Episode", StringComparison.OrdinalIgnoreCase) || p.Name.Equals("Podcast", StringComparison.OrdinalIgnoreCase));
-        if ((!allowPodcastEpisodes && podcastEpisode)
-            || parts.Any(p => p.Name.Equals("Profile", StringComparison.OrdinalIgnoreCase))
-            || ((!allowVideoChartRows && rawItemJson.Contains("MUSIC_PAGE_TYPE_NON_MUSIC_AUDIO_TRACK_PAGE", StringComparison.Ordinal)) && !(allowPodcastEpisodes && podcastEpisode))
-            || (!allowPodcastEpisodes && rawItemJson.Contains("MUSIC_PAGE_TYPE_PODCAST_SHOW_DETAIL_PAGE", StringComparison.Ordinal)))
+        // Strictly exclude Podcast / Episode / Profile non-music rows (matches OG Echo APK SearchSummaryPage.kt)
+        if (parts.Any(p => p.Name.Equals("Episode", StringComparison.OrdinalIgnoreCase)
+                        || p.Name.Equals("Podcast", StringComparison.OrdinalIgnoreCase)
+                        || p.Name.Equals("Profile", StringComparison.OrdinalIgnoreCase)))
+        {
             return null;
+        }
+        if ((!allowVideoChartRows && item.ToJsonString().Contains("MUSIC_PAGE_TYPE_NON_MUSIC_AUDIO_TRACK_PAGE", StringComparison.Ordinal))
+            || item.ToJsonString().Contains("MUSIC_PAGE_TYPE_PODCAST_SHOW_DETAIL_PAGE", StringComparison.Ordinal))
+        {
+            return null;
+        }
 
         var artists = new List<ArtistRef>();
         AlbumRef? album = null;
@@ -403,7 +406,6 @@ public static class InnertubeParsers
             DurationText = duration > 0 ? TrackItem.FormatSeconds(duration) : "",
             Thumbnail = BestThumb(item["thumbnail"], 320),
             IsVideo = isVideo,
-            IsPodcastEpisode = podcastEpisode,
             Explicit = isExplicit,
             Plays = plays,
             PlaylistId = ep.PlaylistId,
@@ -485,20 +487,337 @@ public static class InnertubeParsers
         };
     }
 
+    public sealed record PodcastItems(List<MediaCardItem> Cards, List<TrackItem> Tracks);
+
+    private static EndpointTarget? FindPodcastEndpoint(JsonNode? node, int depth = 0)
+    {
+        if (node is null || depth > 10) return null;
+        if (node is JsonObject obj)
+        {
+            if (obj["browseEndpoint"] is JsonObject browse)
+            {
+                var bid = browse["browseId"]?.GetValue<string>() ?? "";
+                if (bid.StartsWith("MPSP", StringComparison.Ordinal))
+                    return new EndpointTarget("podcast", bid, Params: browse["params"]?.GetValue<string>());
+                if (bid.StartsWith("MPED", StringComparison.Ordinal))
+                {
+                    var episodeId = bid[4..];
+                    if (episodeId.Length > 0)
+                        return new EndpointTarget("track", episodeId, VideoType: "MUSIC_VIDEO_TYPE_PODCAST_EPISODE");
+                }
+            }
+            foreach (var key in new[] { "navigationEndpoint", "title", "onTap" })
+            {
+                if (obj[key] is null) continue;
+                var hit = FindPodcastEndpoint(obj[key], depth + 1);
+                if (hit is not null) return hit;
+            }
+            if (obj["watchEndpoint"] is JsonObject watch)
+            {
+                var vid = watch["videoId"]?.GetValue<string>();
+                if (!string.IsNullOrEmpty(vid))
+                {
+                    var vtype = watch["watchEndpointMusicSupportedConfigs"]?["watchEndpointMusicConfig"]?["musicVideoType"]?.GetValue<string>();
+                    return new EndpointTarget("track", vid, watch["playlistId"]?.GetValue<string>(), watch["params"]?.GetValue<string>(), vtype ?? "MUSIC_VIDEO_TYPE_PODCAST_EPISODE");
+                }
+            }
+            foreach (var key in new[] { "overlay", "thumbnailOverlay", "playNavigationEndpoint" })
+            {
+                if (obj[key] is null) continue;
+                var hit = FindPodcastEndpoint(obj[key], depth + 1);
+                if (hit is not null) return hit;
+            }
+            foreach (var kv in obj)
+            {
+                if (kv.Key is "menu" or "badges" or "browseEndpoint" or "navigationEndpoint" or "title" or "onTap" or "watchEndpoint" or "overlay" or "thumbnailOverlay" or "playNavigationEndpoint") continue;
+                var hit = FindPodcastEndpoint(kv.Value, depth + 1);
+                if (hit is not null) return hit;
+            }
+        }
+        else if (node is JsonArray arr)
+        {
+            foreach (var item in arr)
+            {
+                var hit = FindPodcastEndpoint(item, depth + 1);
+                if (hit is not null) return hit;
+            }
+        }
+        return null;
+    }
+
+    private static int ParseDurationTextSeconds(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return 0;
+        int colon = ParseDurationSeconds(text);
+        if (colon > 0) return colon;
+        int total = 0;
+        var hr = Regex.Match(text, @"(\d+)\s*(?:hr|hour|hours|h)\b", RegexOptions.IgnoreCase);
+        if (hr.Success) total += int.Parse(hr.Groups[1].Value) * 3600;
+        var min = Regex.Match(text, @"(\d+)\s*(?:min|minute|minutes|m)\b", RegexOptions.IgnoreCase);
+        if (min.Success) total += int.Parse(min.Groups[1].Value) * 60;
+        var sec = Regex.Match(text, @"(\d+)\s*(?:sec|second|seconds|s)\b", RegexOptions.IgnoreCase);
+        if (sec.Success) total += int.Parse(sec.Groups[1].Value);
+        return total;
+    }
+
+    private static TrackItem? ParsePodcastTrack(JsonObject renderer, string showName, string fallbackThumb)
+    {
+        string title, subtitle = "", durationText = "", thumbnail = "";
+        string? videoId = null;
+        if (renderer["flexColumns"] is JsonArray cols)
+        {
+            var col0 = cols.Count > 0 ? cols[0]?["musicResponsiveListItemFlexColumnRenderer"]?["text"] : null;
+            var col1 = cols.Count > 1 ? cols[1]?["musicResponsiveListItemFlexColumnRenderer"]?["text"] : null;
+            title = Text(col0);
+            subtitle = Text(col1);
+            if (string.IsNullOrWhiteSpace(title)) return null;
+            var ep = FindPodcastEndpoint(col0) ?? FindPodcastEndpoint(renderer["overlay"])
+                ?? FindPodcastEndpoint(renderer["navigationEndpoint"]) ?? FindPodcastEndpoint(renderer["playlistItemData"]);
+            if (ep?.Kind == "track") videoId = ep.Id;
+            if (renderer["fixedColumns"] is JsonArray fixedCols && fixedCols.Count > 0)
+                durationText = Text(fixedCols[^1]?["musicResponsiveListItemFixedColumnRenderer"]?["text"]);
+            if (string.IsNullOrWhiteSpace(durationText) && cols.Count > 2)
+                durationText = Text(cols[^1]?["musicResponsiveListItemFlexColumnRenderer"]?["text"]);
+            thumbnail = BestThumb(renderer["thumbnail"], 360);
+        }
+        else
+        {
+            title = Text(renderer["title"]);
+            subtitle = Text(renderer["subtitle"]);
+            if (string.IsNullOrWhiteSpace(title)) return null;
+            var ep = FindPodcastEndpoint(renderer["onTap"]) ?? FindPodcastEndpoint(renderer["title"])
+                ?? FindPodcastEndpoint(renderer["navigationEndpoint"]);
+            if (ep?.Kind == "track") videoId = ep.Id;
+            durationText = Text(renderer["playbackProgress"]?["musicPlaybackProgressRenderer"]?["durationText"]);
+            if (string.IsNullOrWhiteSpace(durationText)) durationText = Text(renderer["lengthText"]);
+            if (string.IsNullOrWhiteSpace(durationText) && renderer["fixedColumns"] is JsonArray fcols && fcols.Count > 0)
+                durationText = Text(fcols[^1]?["musicResponsiveListItemFixedColumnRenderer"]?["text"]);
+            thumbnail = BestThumb(renderer["thumbnail"], 360);
+        }
+        if (string.IsNullOrWhiteSpace(videoId))
+        {
+            videoId = renderer["playlistItemData"]?["videoId"]?.GetValue<string>();
+            if (string.IsNullOrWhiteSpace(videoId)) videoId = FindPodcastEndpoint(renderer)?.Id;
+        }
+        if (string.IsNullOrWhiteSpace(videoId)) return null;
+        int duration = ParseDurationTextSeconds(durationText);
+        if (duration == 0) duration = ParseDurationTextSeconds(subtitle);
+        string displayShow = string.IsNullOrWhiteSpace(showName) ? "Podcast" : showName;
+        return new TrackItem
+        {
+            Id = videoId,
+            Title = title,
+            Artists = new List<ArtistRef> { new() { Name = displayShow } },
+            Album = new AlbumRef { Name = displayShow },
+            AlbumArtist = displayShow,
+            DurationSeconds = duration,
+            DurationText = duration > 0 ? TrackItem.FormatSeconds(duration) : "",
+            Thumbnail = string.IsNullOrWhiteSpace(thumbnail) ? fallbackThumb : thumbnail,
+            IsEpisode = true,
+        };
+    }
+
+    private static object? ParsePodcastItemRenderer(string key, JsonObject renderer, string showName, string fallbackThumb)
+    {
+        if (key == "musicTwoRowItemRenderer")
+        {
+            var title = Text(renderer["title"]);
+            if (string.IsNullOrWhiteSpace(title)) return null;
+            var ep = FindPodcastEndpoint(renderer["navigationEndpoint"]) ?? FindPodcastEndpoint(renderer["title"])
+                ?? FindPodcastEndpoint(renderer["thumbnailOverlay"]);
+            var sub = string.Join(" • ", SplitRuns(renderer["subtitle"]).Select(p => p.Name));
+            if (ep?.Kind == "podcast" || sub.Contains("Podcast", StringComparison.OrdinalIgnoreCase))
+            {
+                if (ep is null || ep.Kind != "podcast") return null;
+                return new MediaCardItem
+                {
+                    Id = ep.Id,
+                    Kind = "podcast",
+                    Title = title,
+                    Subtitle = sub,
+                    Thumbnail = BestThumb(renderer["thumbnailRenderer"] ?? renderer["thumbnail"], 420),
+                    Params = ep.Params,
+                };
+            }
+            if (ep?.Kind == "track")
+            {
+                var row = new JsonObject
+                {
+                    ["title"] = renderer["title"]?.DeepClone(),
+                    ["subtitle"] = renderer["subtitle"]?.DeepClone(),
+                    ["onTap"] = new JsonObject { ["watchEndpoint"] = new JsonObject { ["videoId"] = ep.Id } },
+                };
+                return ParsePodcastTrack(row, showName, string.IsNullOrWhiteSpace(fallbackThumb) ? BestThumb(renderer["thumbnailRenderer"], 420) : fallbackThumb);
+            }
+            return null;
+        }
+        if (key == "musicResponsiveListItemRenderer")
+        {
+            var cols = renderer["flexColumns"] as JsonArray;
+            var col0 = cols is { Count: > 0 } ? cols[0]?["musicResponsiveListItemFlexColumnRenderer"]?["text"] : null;
+            var col1 = cols is { Count: > 1 } ? cols[1]?["musicResponsiveListItemFlexColumnRenderer"]?["text"] : null;
+            var title = Text(col0);
+            if (string.IsNullOrWhiteSpace(title)) return null;
+            var sub = Text(col1);
+            var ep = FindPodcastEndpoint(col0) ?? FindPodcastEndpoint(renderer["overlay"])
+                ?? FindPodcastEndpoint(renderer["navigationEndpoint"]) ?? FindPodcastEndpoint(renderer["playlistItemData"]);
+            if (ep?.Kind == "podcast" || sub.StartsWith("Podcast", StringComparison.OrdinalIgnoreCase))
+            {
+                if (ep is null || ep.Kind != "podcast") return null;
+                return new MediaCardItem
+                {
+                    Id = ep.Id,
+                    Kind = "podcast",
+                    Title = title,
+                    Subtitle = sub,
+                    Thumbnail = BestThumb(renderer["thumbnail"], 420),
+                    Params = ep.Params,
+                };
+            }
+            return ParsePodcastTrack(renderer, showName, fallbackThumb);
+        }
+        if (key == "musicMultiRowListItemRenderer")
+            return ParsePodcastTrack(renderer, showName, fallbackThumb);
+        return null;
+    }
+
+    private static void AppendPodcastRenderer(ShelfSection shelf, string key, JsonObject renderer, string showName, string fallbackThumb)
+    {
+        var parsed = ParsePodcastItemRenderer(key, renderer, showName, fallbackThumb);
+        if (parsed is TrackItem track)
+        {
+            if (shelf.Tracks.All(t => t.Id != track.Id)) shelf.Tracks.Add(track);
+        }
+        else if (parsed is MediaCardItem card)
+        {
+            if (shelf.Cards.All(c => c.Id != card.Id)) shelf.Cards.Add(card);
+        }
+    }
+
+    private static void AppendPodcastSectionContents(ShelfSection shelf, JsonNode? contents, string showName, string fallbackThumb)
+    {
+        if (contents is not JsonArray items) return;
+        foreach (var it in items)
+        {
+            if (it is not JsonObject itemObj) continue;
+            if (itemObj["musicTwoRowItemRenderer"] is JsonObject tri)
+                AppendPodcastRenderer(shelf, "musicTwoRowItemRenderer", tri, showName, fallbackThumb);
+            else if (itemObj["musicResponsiveListItemRenderer"] is JsonObject rli)
+                AppendPodcastRenderer(shelf, "musicResponsiveListItemRenderer", rli, showName, fallbackThumb);
+            else if (itemObj["musicMultiRowListItemRenderer"] is JsonObject mrl)
+                AppendPodcastRenderer(shelf, "musicMultiRowListItemRenderer", mrl, showName, fallbackThumb);
+        }
+    }
+
+    public static HomeFeedResult ParsePodcastsPage(JsonNode? root)
+    {
+        var shelves = new List<ShelfSection>();
+        Walk(root, 0, obj =>
+        {
+            if (obj["musicCarouselShelfRenderer"] is JsonObject car)
+            {
+                var title = Text(car["header"]?["musicCarouselShelfBasicHeaderRenderer"]?["title"]);
+                var shelf = new ShelfSection { Title = string.IsNullOrWhiteSpace(title) ? "Podcasts" : title };
+                AppendPodcastSectionContents(shelf, car["contents"], "", "");
+                if (shelf.Tracks.Count > 0 || shelf.Cards.Count > 0) shelves.Add(shelf);
+            }
+            else if (obj["musicShelfRenderer"] is JsonObject ms)
+            {
+                var title = Text(ms["title"]);
+                var shelf = new ShelfSection { Title = string.IsNullOrWhiteSpace(title) ? "Podcasts" : title };
+                AppendPodcastSectionContents(shelf, ms["contents"], "", "");
+                if (shelf.Tracks.Count > 0 || shelf.Cards.Count > 0) shelves.Add(shelf);
+            }
+        });
+        return new HomeFeedResult
+        {
+            Shelves = shelves,
+            Continuation = FindSectionContinuation(root) ?? FindContinuation(root),
+        };
+    }
+
+    public static DetailPageResult ParsePodcastPage(JsonNode? root)
+    {
+        var page = new DetailPageResult { Kind = "podcast", Subtitle = "Podcast" };
+        var header = FindFirstObject(root, "musicResponsiveHeaderRenderer") ?? FindFirstObject(root, "musicHeaderRenderer");
+        if (header is not null)
+        {
+            page.Title = Text(header["title"]);
+            page.Thumbnail = BestThumb(header["thumbnail"], 544);
+            var descNode = header["description"]?["musicDescriptionShelfRenderer"]?["description"]
+                ?? header["description"];
+            var desc = Text(descNode);
+            if (!string.IsNullOrWhiteSpace(desc)) page.Description = desc;
+        }
+        if (string.IsNullOrWhiteSpace(page.Thumbnail))
+        {
+            var thumbHeader = FindFirstObject(root, "musicThumbnailRenderer") ?? header;
+            page.Thumbnail = BestThumb(thumbHeader?["thumbnail"] ?? thumbHeader, 544);
+        }
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        void AddEpisode(JsonObject renderer)
+        {
+            var tr = ParsePodcastTrack(renderer, page.Title, page.Thumbnail);
+            if (tr is null || !seen.Add(tr.Id)) return;
+            page.Tracks.Add(tr);
+        }
+        Walk(root, 0, obj =>
+        {
+            if (obj["musicMultiRowListItemRenderer"] is JsonObject multi) AddEpisode(multi);
+            else if (obj["musicResponsiveListItemRenderer"] is JsonObject rli) AddEpisode(rli);
+        });
+        page.Continuation = FindSectionContinuation(root) ?? FindContinuation(root);
+        return page;
+    }
+
+    public static PodcastItems ParsePodcastSearchItems(JsonNode? root)
+    {
+        var cards = new List<MediaCardItem>();
+        var tracks = new List<TrackItem>();
+        var seenCards = new HashSet<string>(StringComparer.Ordinal);
+        var seenTracks = new HashSet<string>(StringComparer.Ordinal);
+        void Add(object? parsed)
+        {
+            if (parsed is MediaCardItem card && seenCards.Add(card.Id)) cards.Add(card);
+            else if (parsed is TrackItem track && seenTracks.Add(track.Id)) tracks.Add(track);
+        }
+        Walk(root, 0, obj =>
+        {
+            if (obj["musicTwoRowItemRenderer"] is JsonObject tri)
+                Add(ParsePodcastItemRenderer("musicTwoRowItemRenderer", tri, "", ""));
+            else if (obj["musicResponsiveListItemRenderer"] is JsonObject rli)
+                Add(ParsePodcastItemRenderer("musicResponsiveListItemRenderer", rli, "", ""));
+            else if (obj["musicMultiRowListItemRenderer"] is JsonObject mrl)
+                Add(ParsePodcastItemRenderer("musicMultiRowListItemRenderer", mrl, "", ""));
+            else if (obj["musicCardShelfRenderer"] is JsonObject mcs)
+            {
+                var card = new JsonObject
+                {
+                    ["title"] = mcs["title"]?.DeepClone(),
+                    ["subtitle"] = mcs["subtitle"]?.DeepClone(),
+                    ["navigationEndpoint"] = mcs["onTap"]?.DeepClone(),
+                    ["thumbnailRenderer"] = mcs["thumbnail"]?.DeepClone(),
+                };
+                Add(ParsePodcastItemRenderer("musicTwoRowItemRenderer", card, "", ""));
+            }
+        });
+        return new PodcastItems(cards, tracks);
+    }
+
     // ------------------------------------------------------------- Page level
 
-    public static HomeFeedResult ParseHome(JsonNode? root, bool includePodcastChip = false)
+    public static HomeFeedResult ParseHome(JsonNode? root)
     {
         var res = new HomeFeedResult
         {
-            MoodChips = ParseMoodChips(root, includePodcastChip),
+            MoodChips = ParseMoodChips(root),
             Shelves = ParseShelves(root),
             Continuation = FindSectionContinuation(root),
         };
         return res;
     }
 
-    public static List<MoodChip> ParseMoodChips(JsonNode? root, bool includePodcastChip = false)
+    public static List<MoodChip> ParseMoodChips(JsonNode? root)
     {
         var chips = new List<MoodChip>();
         Walk(root, 0, obj =>
@@ -512,9 +831,9 @@ public static class InnertubeParsers
 
                 // Exact match to OG Echo APK HomeScreen.kt:927 - exclude broken "Podcasts" & "Uploaded" chips!
                 if (string.IsNullOrEmpty(label) || string.IsNullOrEmpty(p)) return;
-                if ((!includePodcastChip && (label.Equals("Podcasts", StringComparison.OrdinalIgnoreCase)
+                if (label.Equals("Podcasts", StringComparison.OrdinalIgnoreCase)
                     || label.Equals("Podcast", StringComparison.OrdinalIgnoreCase)
-                    || label.Equals("Episodes", StringComparison.OrdinalIgnoreCase)))
+                    || label.Equals("Episodes", StringComparison.OrdinalIgnoreCase)
                     || label.Equals("Uploaded", StringComparison.OrdinalIgnoreCase)
                     || bid.Equals("FEmusic_non_music_audio", StringComparison.OrdinalIgnoreCase))
                 {
@@ -645,134 +964,6 @@ public static class InnertubeParsers
         return shelves;
     }
 
-    private static EndpointTarget? FindPodcastShowEndpoint(JsonNode? node)
-    {
-        if (node is JsonObject obj)
-        {
-            if (obj["browseEndpoint"] is JsonObject browse && browse["browseId"]?.GetValue<string>() is string id && id.StartsWith("MPSP", StringComparison.Ordinal))
-                return new EndpointTarget("podcast", id, Params: browse["params"]?.GetValue<string>());
-            foreach (var child in obj.Select(kv => kv.Value))
-            {
-                var hit = FindPodcastShowEndpoint(child);
-                if (hit is not null) return hit;
-            }
-        }
-        else if (node is JsonArray arr)
-            foreach (var child in arr) { var hit = FindPodcastShowEndpoint(child); if (hit is not null) return hit; }
-        return null;
-    }
-
-    public static List<TrackItem> ParsePodcastEpisodes(JsonNode? root, MediaCardItem? show = null)
-    {
-        var found = new Dictionary<string, TrackItem>(StringComparer.Ordinal);
-        Walk(root, 0, obj =>
-        {
-            if (obj["musicResponsiveListItemRenderer"] is JsonObject responsive)
-            {
-                var item = ParseResponsiveTrack(responsive, allowVideoChartRows: true, allowPodcastEpisodes: true);
-                if (item is not null && item.IsPodcastEpisode) Add(item);
-            }
-            if (obj["musicMultiRowListItemRenderer"] is JsonObject multi)
-            {
-                var id = FindEndpoint(multi["onTap"]) ?? FindEndpoint(multi["title"]);
-                if (id?.Kind != "track" || string.IsNullOrWhiteSpace(id.Id)) return;
-                var title = Text(multi["title"]);
-                var sub = Text(multi["secondTitle"]);
-                var showEndpoint = FindPodcastShowEndpoint(multi["secondTitle"]);
-                var raw = multi.ToJsonString();
-                if (!raw.Contains("MUSIC_VIDEO_TYPE_PODCAST_EPISODE", StringComparison.Ordinal)) return;
-                var track = new TrackItem
-                {
-                    Id = id.Id, Title = title, IsPodcastEpisode = true,
-                    DurationSeconds = ParseDurationSeconds(Text(multi["lengthText"])),
-                    Thumbnail = BestThumb(multi["thumbnail"], 480),
-                    PlaylistId = id.PlaylistId,
-                    Artists = new List<ArtistRef> { new() { Name = show?.Title ?? sub, Id = show?.Id ?? showEndpoint?.Id } },
-                };
-                Add(track);
-            }
-        });
-        return found.Values.ToList();
-
-        void Add(TrackItem item)
-        {
-            if (show is not null)
-                item.Artists = new List<ArtistRef> { new() { Name = show.Title, Id = show.Id } };
-            if (!found.ContainsKey(item.Id)) found[item.Id] = item;
-        }
-    }
-
-    public static List<MediaCardItem> ParsePodcastShows(JsonNode? root)
-    {
-        var shows = new Dictionary<string, MediaCardItem>(StringComparer.Ordinal);
-        Walk(root, 0, obj =>
-        {
-            if (obj["musicMultiRowListItemRenderer"] is JsonObject multi)
-            {
-                var epJson = multi.ToJsonString();
-                if (!epJson.Contains("MUSIC_VIDEO_TYPE_PODCAST_EPISODE", StringComparison.Ordinal)) return;
-                string title = Text(multi["secondTitle"]);
-                var endpoint = FindPodcastShowEndpoint(multi["secondTitle"]);
-                if (string.IsNullOrWhiteSpace(title)) title = "Podcast show";
-                if (endpoint?.Id is not { Length: > 0 } showId || !showId.StartsWith("MPSP", StringComparison.Ordinal)) return;
-                if (!shows.ContainsKey(showId)) shows[showId] = new MediaCardItem { Id = showId, Kind = "podcast", Title = title, Thumbnail = BestThumb(multi["thumbnail"], 400), Params = endpoint.Params };
-            }
-            if (obj["musicTwoRowItemRenderer"] is JsonObject card)
-            {
-                var parsed = ParseTwoRowItem(card) as MediaCardItem;
-                var ep = FindEndpoint(card["navigationEndpoint"]) ?? FindEndpoint(card["title"]);
-                if (parsed is not null && ep?.Id?.StartsWith("MPSP", StringComparison.Ordinal) == true)
-                {
-                    parsed.Id = ep.Id; parsed.Kind = "podcast"; parsed.Params = ep.Params;
-                    shows.TryAdd(parsed.Id, parsed);
-                }
-            }
-        });
-        return shows.Values.ToList();
-    }
-
-    private static ArtistRef? ParsePodcastShowArtist(JsonNode? column)
-    {
-        var runs = column?["musicResponsiveListItemFlexColumnRenderer"]?["text"]?["runs"] as JsonArray;
-        if (runs is null) return null;
-        foreach (var run in runs)
-        {
-            var endpoint = FindPodcastShowEndpoint(run);
-            if (endpoint is null) continue;
-            string name = Text(run);
-            if (!string.IsNullOrWhiteSpace(name)) return new ArtistRef { Name = name, Id = endpoint.Id };
-        }
-        return null;
-    }
-
-    private static MediaCardItem? ParsePodcastSearchShow(JsonObject item)
-    {
-        var endpoint = FindPodcastShowEndpoint(item["navigationEndpoint"]);
-        if (endpoint is null) return null;
-        var columns = item["flexColumns"] as JsonArray;
-        var titleColumn = columns is { Count: > 0 } ? columns[0] : null;
-        var subtitleColumn = columns is { Count: > 1 } ? columns[1] : null;
-        string title = Text(titleColumn?["musicResponsiveListItemFlexColumnRenderer"]?["text"]);
-        if (string.IsNullOrWhiteSpace(title)) return null;
-        return new MediaCardItem
-        {
-            Id = endpoint.Id, Kind = "podcast", Title = title,
-            Subtitle = Text(subtitleColumn?["musicResponsiveListItemFlexColumnRenderer"]?["text"]), Thumbnail = BestThumb(item["thumbnail"], 400), Params = endpoint.Params,
-        };
-    }
-
-    private static TrackItem? ParsePodcastSearchEpisode(JsonObject item)
-    {
-        string raw = item.ToJsonString();
-        if (!raw.Contains("MUSIC_VIDEO_TYPE_PODCAST_EPISODE", StringComparison.Ordinal)) return null;
-        var track = ParseResponsiveTrack(item, allowVideoChartRows: true, allowPodcastEpisodes: true);
-        if (track is null || !track.IsPodcastEpisode) return null;
-        var columns = item["flexColumns"] as JsonArray;
-        var show = ParsePodcastShowArtist(columns is { Count: > 1 } ? columns[1] : null);
-        if (show is not null) track.Artists = new List<ArtistRef> { show };
-        return track;
-    }
-
     public static SearchPageResult ParseSearch(JsonNode? root)
     {
         var res = new SearchPageResult { Continuation = FindSectionContinuation(root) };
@@ -802,18 +993,6 @@ public static class InnertubeParsers
 
             if (obj["musicResponsiveListItemRenderer"] is JsonObject rli)
             {
-                var podcastShow = ParsePodcastSearchShow(rli);
-                if (podcastShow is not null)
-                {
-                    if (seen.Add("podcast:" + podcastShow.Id)) res.Podcasts.Add(podcastShow);
-                    return;
-                }
-                var podcastEpisode = ParsePodcastSearchEpisode(rli);
-                if (podcastEpisode is not null)
-                {
-                    if (seen.Add("podcast-episode:" + podcastEpisode.Id)) res.PodcastEpisodes.Add(podcastEpisode);
-                    return;
-                }
                 var tr = ParseResponsiveTrack(rli);
                 if (tr is not null)
                 {

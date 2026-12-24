@@ -46,6 +46,7 @@ public partial class MainWindow
         new("MobileSabrina", "Sabrina Carpenter", "Official mobile artwork · suggested by notdieinganymore"),
         new("MobileSabrina2", "Sabrina Carpenter 2", "Official mobile artwork · suggested by Falvik"),
         new("MobileSadie", "Sadie Sink", "Official mobile artwork · community request"),
+        new("MobileGta6", "GTA 6", "Official mobile artwork · Vice City sunset gradient with palm silhouettes"),
         new("Sky", "Sky Icon", "Official mobile artwork · sky theme"),
     };
 
@@ -56,6 +57,8 @@ public partial class MainWindow
     private SpectrumVisualizerControl? _flowSpectrum;
     private Border? _flowLyricCard;
     private StackPanel? _flowLyricContent;
+    private ScrollViewer? _flowLyricsScroller;
+    private StackPanel? _flowLyricsStack;
 
     // ========================================================= 1. MUSIC FLOW (Vertical Discovery Mode)
 
@@ -78,6 +81,7 @@ public partial class MainWindow
                     var sr = await _yt.SearchAsync("top global hits", "songs");
                     seeds = sr.Tracks;
                 }
+                seeds = seeds.Where(t => (!_store.Settings.HideVideoSongs || !t.IsVideo) && !_store.IsTrackExcluded(t)).ToList();
                 if (seeds.Count > 0)
                     await _audio.PlayQueueAsync(seeds, 0, autoRadioIfSingle: true);
             }
@@ -142,32 +146,30 @@ public partial class MainWindow
         stack.Children.Add(_flowTitleBlock);
         stack.Children.Add(_flowArtistBlock);
 
-        // Upstream Echo Music Flow 2-line ExtraBold live synced lyrics
         _flowLyricLine1 = new TextBlock
         {
             Text = "",
-            FontSize = 25,
+            FontSize = 21,
             FontWeight = FontWeight.ExtraBold,
             Transitions = new Transitions
             {
                 new DoubleTransition { Property = Visual.OpacityProperty, Duration = TimeSpan.FromMilliseconds(240), Easing = new CubicEaseOut() },
-                new DoubleTransition { Property = TextBlock.FontSizeProperty, Duration = TimeSpan.FromMilliseconds(360), Easing = new CubicEaseOut() },
             },
             Foreground = ResBrush("AccentBrush"),
             TextAlignment = TextAlignment.Center,
             TextWrapping = TextWrapping.Wrap,
+            LineHeight = 30,
             Width = 560,
             MaxWidth = 560,
         };
         _flowLyricLine2 = new TextBlock
         {
             Text = "",
-            FontSize = 16,
+            FontSize = 15,
             FontWeight = FontWeight.SemiBold,
             Transitions = new Transitions
             {
                 new DoubleTransition { Property = Visual.OpacityProperty, Duration = TimeSpan.FromMilliseconds(240), Easing = new CubicEaseOut() },
-                new DoubleTransition { Property = TextBlock.FontSizeProperty, Duration = TimeSpan.FromMilliseconds(360), Easing = new CubicEaseOut() },
             },
             Foreground = ResBrush("TextMutedBrush"),
             TextAlignment = TextAlignment.Center,
@@ -175,9 +177,36 @@ public partial class MainWindow
             Width = 560,
             MaxWidth = 560,
         };
+        var flowStatusStack = new StackPanel { Spacing = 6, HorizontalAlignment = HorizontalAlignment.Stretch };
+        flowStatusStack.Children.Add(_flowLyricLine1);
+        flowStatusStack.Children.Add(_flowLyricLine2);
+
+        _flowLyricsStack = new StackPanel { Spacing = 0, HorizontalAlignment = HorizontalAlignment.Stretch };
+        _flowLyricsScroller = new ScrollViewer
+        {
+            Height = 176,
+            Width = 560,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Hidden,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            IsVisible = false,
+            Content = _flowLyricsStack,
+            OpacityMask = new LinearGradientBrush
+            {
+                StartPoint = new RelativePoint(0, 0, RelativeUnit.Relative),
+                EndPoint = new RelativePoint(0, 1, RelativeUnit.Relative),
+                GradientStops = new GradientStops
+                {
+                    new GradientStop(Color.FromArgb(0, 0, 0, 0), 0),
+                    new GradientStop(Color.FromArgb(255, 0, 0, 0), 0.12),
+                    new GradientStop(Color.FromArgb(255, 0, 0, 0), 0.88),
+                    new GradientStop(Color.FromArgb(0, 0, 0, 0), 1),
+                },
+            },
+        };
         var flowLyricContent = new StackPanel { Spacing = 7, HorizontalAlignment = HorizontalAlignment.Stretch };
-        flowLyricContent.Children.Add(_flowLyricLine1);
-        flowLyricContent.Children.Add(_flowLyricLine2);
+        flowLyricContent.Children.Add(flowStatusStack);
+        flowLyricContent.Children.Add(_flowLyricsScroller);
         _flowSpectrum = new SpectrumVisualizerControl { Width = 260, Height = 38, BarCount = 30, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 3, 0, 0) };
         flowLyricContent.Children.Add(_flowSpectrum);
         _flowLyricContent = flowLyricContent;
@@ -248,8 +277,10 @@ public partial class MainWindow
 
         card.Child = stack;
         SetCenterContent(card);
+        ResetFlowLyricsUi();
         UpdateMusicFlowLyricWidth();
         RefreshMusicFlowCardUi();
+        SyncActiveLyricHighlight(_audio.PositionSeconds);
     }
 
     internal void RefreshMusicFlowCardUi()
@@ -267,11 +298,99 @@ public partial class MainWindow
         if (_flowLyricCard is null || _flowLyricLine1 is null || _flowLyricLine2 is null || _flowLyricContent is null) return;
         double available = CenterViewHost.Bounds.Width;
         if (available <= 1) available = 660;
-        double textWidth = Math.Clamp(available - 100, 140, 560);
+        double textWidth = Math.Clamp(available - 100, 180, 560);
         _flowLyricLine1.Width = textWidth;
         _flowLyricLine2.Width = textWidth;
         _flowLyricContent.Width = textWidth;
         _flowLyricCard.Width = textWidth + 36;
+        if (_flowLyricsScroller is not null && _flowLyricsStack is not null)
+        {
+            _flowLyricsScroller.Width = textWidth;
+            _flowLyricsStack.Width = textWidth;
+            double pad = Math.Max(_flowLyricsScroller.Height / 2 - 28, 24);
+            _flowLyricsStack.Margin = new Thickness(0, pad, 0, pad);
+        }
+    }
+
+    // ========================================================= 1B. PODCASTS (Official Desktop browse + fallback)
+
+    internal async Task LoadPodcastsViewAsync()
+    {
+        ShowLoadingSkeleton("Loading Podcasts...");
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            var feed = await _yt.GetPodcastsAsync(timeout.Token);
+            var root = new StackPanel { Spacing = 22 };
+            var header = new Grid { ColumnDefinitions = ColumnDefinitions.Parse("*,Auto") };
+            var titleStack = new StackPanel { Spacing = 3 };
+            titleStack.Children.Add(new TextBlock { Text = "Podcasts", FontSize = 28, FontWeight = FontWeight.ExtraBold });
+            titleStack.Children.Add(new TextBlock
+            {
+                Text = "Shows and episodes from YouTube Music",
+                FontSize = 13.5,
+                Foreground = ResBrush("TextSecondaryBrush"),
+            });
+            header.Children.Add(titleStack);
+            var refreshBtn = new Button { Classes = { "pill" }, Content = "Refresh", Padding = new Thickness(16, 8), VerticalAlignment = VerticalAlignment.Center };
+            refreshBtn.Click += async (_, _) => await LoadPodcastsViewAsync();
+            Grid.SetColumn(refreshBtn, 1);
+            header.Children.Add(refreshBtn);
+            root.Children.Add(header);
+
+            if (feed.Shelves.Count == 0)
+            {
+                root.Children.Add(EmptyHint("No podcasts returned right now. Try Refresh or search for a show by name."));
+                SetCenterContent(root);
+                return;
+            }
+
+            var shelvesHost = new StackPanel { Spacing = 22 };
+            foreach (var shelf in feed.Shelves)
+                shelvesHost.Children.Add(BuildShelfElement(shelf));
+            root.Children.Add(shelvesHost);
+
+            string? nextContinuation = feed.Continuation;
+            if (!string.IsNullOrEmpty(nextContinuation))
+            {
+                var moreBtn = new Button
+                {
+                    Classes = { "pill" },
+                    Content = "Load more podcasts",
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    Padding = new Thickness(22, 9),
+                    Margin = new Thickness(0, 6, 0, 8),
+                };
+                moreBtn.Click += async (_, _) =>
+                {
+                    if (string.IsNullOrEmpty(nextContinuation)) return;
+                    moreBtn.IsEnabled = false;
+                    moreBtn.Content = "Loading…";
+                    try
+                    {
+                        var requested = nextContinuation;
+                        var more = await _yt.ContinuePodcastsAsync(requested);
+                        nextContinuation = string.Equals(more.Continuation, requested, StringComparison.Ordinal) ? null : more.Continuation;
+                        foreach (var shelf in more.Shelves)
+                            shelvesHost.Children.Add(BuildShelfElement(shelf));
+                        if (string.IsNullOrEmpty(nextContinuation)) moreBtn.IsVisible = false;
+                        else { moreBtn.Content = "Load more podcasts"; moreBtn.IsEnabled = true; }
+                    }
+                    catch (Exception ex)
+                    {
+                        moreBtn.Content = "Load more podcasts";
+                        moreBtn.IsEnabled = true;
+                        ShowToast($"Could not load more podcasts: {ex.Message}");
+                    }
+                };
+                root.Children.Add(moreBtn);
+            }
+            SetCenterContent(root);
+        }
+        catch (Exception ex)
+        {
+            SetCenterContent(ErrorCard("Could not load Podcasts", ex.Message, () => _ = LoadPodcastsViewAsync()));
+        }
     }
 
     // ========================================================= 2. LIBRARY VIEW
@@ -965,6 +1084,15 @@ public partial class MainWindow
         return match.Success ? match.Groups[1].Value : "";
     }
 
+    private static string BuildSpotifyPlaylistSourceUrl(string url)
+    {
+        var match = System.Text.RegularExpressions.Regex.Match(
+            url ?? "",
+            @"spotify\.com/(?:intl-[a-z-]+/)?playlist/([A-Za-z0-9]+)",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        return match.Success ? $"https://open.spotify.com/playlist/{match.Groups[1].Value}" : "";
+    }
+
     internal void RenderSpotifyImportView()
     {
         var root = new StackPanel { Spacing = 18, MaxWidth = 760, HorizontalAlignment = HorizontalAlignment.Left };
@@ -1097,6 +1225,8 @@ public partial class MainWindow
                     var pl = _store.CreatePlaylist(name, "", tracks);
                     pl.OwnerName = owner;
                     pl.Source = "YouTube Music";
+                    if (MusicDnaAndExtras.TryGetYouTubePlaylistId(spotifyUrl, out var ytPlaylistId))
+                        pl.SourceUrl = $"https://music.youtube.com/playlist?list={ytPlaylistId}";
                     _store.SaveDebounced();
                     ShowToast($"Imported from YouTube Music: {tracks.Count} track(s)");
                     await NavigateToAsync("pl:" + pl.Id, () => { RenderLocalPlaylistDetail(pl); return Task.CompletedTask; });
@@ -1118,7 +1248,9 @@ public partial class MainWindow
                     var pl = _store.CreatePlaylist(name, "", tracks);
                     pl.OwnerName = owner;
                     pl.Source = "Spotify";
-                    pl.SpotifySourceId = ExtractSpotifyCollectionId(spotifyUrl);
+                    pl.SourceUrl = BuildSpotifyPlaylistSourceUrl(spotifyUrl);
+                    // Albums/tracks are snapshots and have no playlist source to refresh.
+                    pl.SpotifySourceId = pl.SourceUrl.Length > 0 ? ExtractSpotifyCollectionId(spotifyUrl) : "";
                     _store.SaveDebounced();
                     ShowToast($"Imported \"{pl.Name}\" ({tracks.Count} tracks)!");
                     await NavigateToAsync("pl:" + pl.Id, () => { RenderLocalPlaylistDetail(pl); return Task.CompletedTask; });
@@ -1190,6 +1322,7 @@ public partial class MainWindow
                                 pl.OwnerName = string.IsNullOrWhiteSpace(owner) ? profile.Name : owner;
                                 pl.Source = "Spotify";
                                 pl.SpotifySourceId = item.Id;
+                                pl.SourceUrl = $"https://open.spotify.com/playlist/{item.Id}";
                                 imported++;
                             }
                             catch { failed++; }
@@ -1269,6 +1402,7 @@ public partial class MainWindow
                             addedPlaylist.OwnerName = string.IsNullOrWhiteSpace(owner) ? profile.Name : owner;
                             addedPlaylist.Source = "Spotify";
                             addedPlaylist.SpotifySourceId = source.Id;
+                            addedPlaylist.SourceUrl = $"https://open.spotify.com/playlist/{source.Id}";
                             _store.SaveNow();
                             add.Content = "Added";
                             statusText.Text = $"Added “{addedPlaylist.Name}” with {tracks.Count} matched tracks. It is now in Your Library / Playlists. Click Added to open it.";
@@ -1618,7 +1752,7 @@ public partial class MainWindow
             return $"{s.PlaybackSpeed:0.00}x";
         }));
 
-        dspStack.Children.Add(BuildLabeledSlider("Hall Reverb Wet Mix", s.AmbientReverb ? $"{(int)(s.ReverbMix * 100)}%" : "Off", 0, 0.65, s.AmbientReverb ? s.ReverbMix : 0, v =>
+        dspStack.Children.Add(BuildLabeledSlider("Hall Reverb Wet Mix", s.AmbientReverb ? $"{(int)(Math.Clamp(s.ReverbMix, 0, 0.65) * 100)}%" : "Off", 0, 0.65, s.AmbientReverb ? Math.Clamp(s.ReverbMix, 0, 0.65) : 0, v =>
         {
             s.AmbientReverb = v > 0.02;
             s.ReverbMix = Math.Round(v, 2);
@@ -1681,6 +1815,7 @@ public partial class MainWindow
                 {
                     new TextBlock { Text = "Echo Music · Native PC Edition", FontSize = 21, FontWeight = FontWeight.Bold },
                     new TextBlock { Text = "Native Windows app built with C# and Avalonia.", FontSize = 13, Foreground = ResBrush("TextSecondaryBrush") },
+                    new TextBlock { Text = "PC Version Managed By V!SHNU", FontSize = 12.5, FontWeight = FontWeight.SemiBold, Foreground = ResBrush("AccentBrush") },
                     new TextBlock { Text = $"Version {DynamicConfigService.CurrentAppVersion} · GPL-3.0", FontSize = 12, Foreground = ResBrush("TextMutedBrush") },
                 }
             }
@@ -2097,17 +2232,7 @@ public partial class MainWindow
         Grid.SetColumn(manageExclusions, 1);
         exclusionsRow.Children.Add(manageExclusions);
         contentCard.Children.Add(exclusionsRow);
-        var dislikedRow = new Grid { ColumnDefinitions = ColumnDefinitions.Parse("*,Auto") };
-        var dislikedCopy = new StackPanel { Spacing = 2, Margin = new Thickness(0, 0, 14, 0), VerticalAlignment = VerticalAlignment.Center };
-        dislikedCopy.Children.Add(new TextBlock { Text = "Disliked songs", FontSize = 14, FontWeight = FontWeight.SemiBold });
-        dislikedCopy.Children.Add(new TextBlock { Text = $"{_store.DislikedSongs.Count} songs · skipped and filtered from discovery", FontSize = 12, Foreground = ResBrush("TextSecondaryBrush"), TextWrapping = TextWrapping.Wrap });
-        dislikedRow.Children.Add(dislikedCopy);
-        var manageDisliked = new Button { Classes = { "pill" }, Content = "Manage dislikes", VerticalAlignment = VerticalAlignment.Center, Padding = new Thickness(13, 7) };
-        manageDisliked.Click += (_, _) => OpenDislikedSongsModal();
-        Grid.SetColumn(manageDisliked, 1);
-        dislikedRow.Children.Add(manageDisliked);
-        contentCard.Children.Add(dislikedRow);
-        root.Children.Add(WrapSettingsCard(contentCard, "content exclusions dislikes disliked songs blocked artists blocked albums blocked songs hide video songs video-only discovery search radio"));
+        root.Children.Add(WrapSettingsCard(contentCard, "content exclusions blocked artists blocked albums blocked songs hide video songs video-only discovery search radio"));
 
         // 3. Lyrics Translation & AI Route + Region
         var lyrCard = new StackPanel { Spacing = 14 };
@@ -2273,14 +2398,6 @@ public partial class MainWindow
         var acctBtn = new Button { Classes = { "pill" }, Content = _yt.IsSignedIn ? "Google account / Guest Mode" : "Google login / Guest Mode", Margin = new Thickness(0, 0, 10, 8) };
         acctBtn.Click += (_, _) => OpenAccountSignInModal();
 
-        var refreshCfgBtn = new Button { Classes = { "pill" }, Content = "Refresh Stream Clients & Check Updates", Margin = new Thickness(0, 0, 10, 8) };
-        refreshCfgBtn.Click += async (_, _) =>
-        {
-            ShowToast("Refreshing YouTube stream client tokens...");
-            var msg = await DynamicConfigService.CheckUpdatesAndRefreshClientsAsync(_yt.SharedHttp, _yt, _store.DataDir);
-            ShowToast(msg);
-        };
-
         var expBtn = new Button { Classes = { "pill" }, Content = "Export Full Backup (.json)", Margin = new Thickness(0, 0, 10, 8) };
         expBtn.Click += async (_, _) =>
         {
@@ -2314,7 +2431,6 @@ public partial class MainWindow
         };
 
         backupRow.Children.Add(acctBtn);
-        backupRow.Children.Add(refreshCfgBtn);
         backupRow.Children.Add(expBtn);
         backupRow.Children.Add(impBtn);
         sysCard.Children.Add(backupRow);
@@ -2324,8 +2440,15 @@ public partial class MainWindow
             FontSize = 11.5,
             Foreground = ResBrush("TextMutedBrush"),
         });
+        sysCard.Children.Add(new TextBlock
+        {
+            Text = "By V!SHNU",
+            FontSize = 12,
+            FontWeight = FontWeight.SemiBold,
+            Foreground = ResBrush("AccentBrush"),
+            Margin = new Thickness(0, 2, 0, 0),
+        });
         root.Children.Add(WrapSettingsCard(sysCard, "system update backup restore storage data folder account logs about version"));
-
         root.Children.Add(noSettingsMatch);
         settingsSearch.Text = _settingsSearchQuery;
         ApplySettingsSearch();

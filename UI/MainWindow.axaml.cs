@@ -9,6 +9,7 @@ using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
+using Avalonia.Media.Transformation;
 using Avalonia.Platform;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
@@ -29,6 +30,10 @@ public partial class MainWindow : Window
     internal readonly AudioEngine _audio;
     internal readonly LyricsService _lyricsSvc;
     internal readonly MusicDnaAndExtras _extras;
+    private readonly PlaylistSyncService _playlistSync;
+    private readonly Dictionary<string, Task<PlaylistSyncResult>> _playlistSyncTasks = new(StringComparer.Ordinal);
+    private readonly BestPartService _bestPartSvc;
+    private Task? _legacySpotifyRecoveryTask;
 
     private readonly DispatcherTimer _uiTimer;
     private readonly DispatcherTimer _visualMotionTimer;
@@ -52,7 +57,6 @@ public partial class MainWindow : Window
     private bool _suppressNavPush;
     private string _activeNavKey = "home";
     private string _currentLibraryTab = "overview";
-    private DateTime _lastPodcastProgressSaveUtc = DateTime.MinValue;
 
     // Right panel state ("now" | "queue" | "lyrics" | "dna")
     private string _dockTab = "now";
@@ -77,9 +81,21 @@ public partial class MainWindow : Window
         public double LastAppliedX;
         public double LastAppliedY;
     }
+
+    // One lyric line, split into DrawText runs with a start time for every run.
+    // Providers that give word times use them; line-only providers get weighted
+    // estimates between the line start and end so fullscreen still lights each word.
+    private sealed class LyricWordRunState
+    {
+        public List<Run> Runs { get; } = new();
+        public List<double> Starts { get; } = new();
+        public int LastSung { get; set; } = -2;
+        public bool LastActive { get; set; }
+    }
     private readonly Dictionary<ScrollViewer, SmoothScrollState> _smoothScrollStates = new();
     private IPointer? _activeScrollBarDragPointer;
     private readonly HashSet<ScrollViewer> _manuallyScrolledLyricViewers = new();
+    private DateTime _lyricManualScrollUntilUtc = DateTime.MinValue;
     private bool _homeContinuationPendingUntilDragEnds;
     private Action? _updateVirtualizedDetailRows;
     private bool _lastForegroundVisible;
@@ -130,6 +146,10 @@ public partial class MainWindow : Window
     private readonly List<string> _searchSuggestionTexts = new();
     private int _searchSuggestionIndex = -1;
     private CancellationTokenSource? _lyricsFetchCts;
+    private CancellationTokenSource? _bestPartCts;
+    private string? _bestPartTrackId;
+    private Heatmap? _bestPartHeat;
+    private long? _bestPartStartMs;
 
     // Home & Charts state
     private HomeFeedResult? _cachedHome;
@@ -157,10 +177,21 @@ public partial class MainWindow : Window
     private string? _autoLyricsRetryTrackId;
     private readonly List<TextBlock> _dockLyricBlocks = new();
     private readonly List<TextBlock> _fsLyricBlocks = new();
-    private readonly List<List<Run>?> _dockLyricWordRuns = new();
-    private readonly List<List<Run>?> _fsLyricWordRuns = new();
-    private readonly List<Run> _flowLyricWordRuns = new();
-    private int _flowWordSyncLine = -1;
+    private readonly List<Border> _fsLyricRows = new();
+    private readonly List<LyricWordRunState?> _dockLyricWordRuns = new();
+    private readonly List<LyricWordRunState?> _fsLyricWordRuns = new();
+    private readonly List<TextBlock> _flowSyncedBlocks = new();
+    private readonly List<Border> _flowSyncedRows = new();
+    private readonly Dictionary<Border, double> _lyricRowScales = new();
+    private readonly List<LyricWordRunState?> _flowSyncedRuns = new();
+    private LyricsData? _flowSyncedLyrics;
+    private LyricWordRunState? _flowActiveWordRuns;
+    private bool _fsLyricsOnly;
+    private bool _bestPartShown;
+    private double _bestPartButtonWidth;
+    private readonly List<Avalonia.Controls.Shapes.Ellipse> _fsAmbientGlows = new();
+    private DateTime _fsAmbientStart = DateTime.UtcNow;
+    private DateTime _fsAmbientLastFrameUtc = DateTime.MinValue;
     private string _flowDisplayedLyricLine1 = "";
     private string _flowDisplayedLyricLine2 = "";
     internal TextBlock? _flowLyricLine1;
@@ -197,6 +228,8 @@ public partial class MainWindow : Window
         _audio = new AudioEngine(_yt, _resolver, _store);
         _lyricsSvc = new LyricsService(_yt);
         _extras = new MusicDnaAndExtras(_yt);
+        _playlistSync = new PlaylistSyncService(_extras);
+        _bestPartSvc = new BestPartService(_yt);
 
         InitializeComponent();
         if (OperatingSystem.IsLinux())
@@ -216,6 +249,8 @@ public partial class MainWindow : Window
         _visualMotionTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(16), DispatcherPriority.Render, OnVisualMotionTick);
         _visualMotionTimer.Interval = AnimationFrameInterval;
         ToastBanner.RenderTransform = _toastTransform;
+        ConfigureBestPartTransitions();
+        InitializeFsAmbientLayer();
         CenterViewHost.SizeChanged += (_, _) => UpdateMusicFlowLyricWidth();
 
         ApplyThemeAndTypography();
@@ -227,11 +262,13 @@ public partial class MainWindow : Window
         FsLyricsScroller.SizeChanged += (_, _) =>
         {
             double width = FsLyricsScroller.Bounds.Width;
+            double height = FsLyricsScroller.Bounds.Height;
             if (width > 0)
+                FsLyricsStack.Width = Math.Max(220, Math.Min(width - 32, 920));
+            if (height > 0)
             {
-                // Keep the whole lyric column centered as one block. Fixed shared width plus
-                // left-aligned rows avoids the visually drifting edges of individually centered lines.
-                FsLyricsStack.Width = Math.Max(220, Math.Min(width - 32, Math.Min(940, width * 0.72)));
+                double pad = Math.Max(height / 2 - 48, 80);
+                FsLyricsStack.Margin = new Thickness(0, pad, 0, pad);
             }
         };
 
@@ -335,6 +372,7 @@ public partial class MainWindow : Window
         "MobileSabrina" => "avares://EchoMusic/Assets/MobileIcons/sabrina-1.png",
         "MobileSabrina2" => "avares://EchoMusic/Assets/MobileIcons/sabrina-2.png",
         "MobileSadie" => "avares://EchoMusic/Assets/MobileIcons/sadie.png",
+        "MobileGta6" => "avares://EchoMusic/Assets/MobileIcons/gta6.png",
         "Sky" => "avares://EchoMusic/Assets/MobileIcons/sky.png",
         "MonoWhite" => "avares://EchoMusic/Assets/MobileIcons/echo-white.png",
         "MonoBlack" => "avares://EchoMusic/Assets/MobileIcons/echo-black.png",
@@ -396,6 +434,8 @@ public partial class MainWindow : Window
         RefreshAccountBadge();
         RenderRightDock();
         UpdateNowPlayingUi();
+        RefreshBestPartButtonWidth();
+        if (!App.VisualSmokeMode) _ = EnsureLegacySpotifySourcesRecoveredAsync();
 
         if (_store.Settings.LocalMusicFolders.Count > 0)
         {
@@ -408,6 +448,8 @@ public partial class MainWindow : Window
 
         await NavigateToAsync("home", () => LoadHomeViewAsync(null));
         if (!App.VisualSmokeMode) _ = CheckForStartupUpdateAsync();
+        // Silent background refresh of imported Spotify/YouTube Music playlists.
+        if (!App.VisualSmokeMode) _ = SyncImportedPlaylistsOnStartupAsync();
     }
 
     private async Task CheckForStartupUpdateAsync()
@@ -415,12 +457,12 @@ public partial class MainWindow : Window
 #if UPDATE_POPUP_PREVIEW
         await Task.Delay(1200); // Let the first screen settle before the local preview.
         var preview = new AppReleaseInfo(
-            "v2.0.6",
-            new Version(2, 0, 6, 0),
+            "v2.0.7",
+            new Version(2, 0, 7, 0),
             "https://github.com/VishnuBele/echo-music-pc/releases/latest",
             null,
-            "# Echo Music PC v2.0.6\n\n**Podcast and search update**\n\n- Adds dedicated podcast and episode search filters.\n- Loads podcast pages as you browse, with an expandable single-row show picker.\n- Refines the Podcasts icon and page description.\n\n*Preview only — no update will be downloaded or installed.*",
-            new DateTimeOffset(2026, 10, 26, 0, 0, 0, TimeSpan.Zero));
+            "# Echo Music PC v2.0.7\n\n**Home and playback refresh**\n\n- Home refresh rotates the Suggested for You pick.\n- The refreshed pick stays idle until the listener explicitly presses Play.\n- Refreshing Home invalidates pending old radio results and replaces the generated next-song tail.\n\n*Preview only — no update will be downloaded or installed.*",
+            new DateTimeOffset(2026, 12, 23, 0, 0, 0, TimeSpan.Zero));
         Dispatcher.UIThread.Post(() => ShowStartupUpdateModal(preview, previewOnly: true));
         return;
 #else
@@ -870,6 +912,7 @@ public partial class MainWindow : Window
         MiniBarSpectrum.BarColor = activeAccent;
         FsSpectrum.BarColor = activeAccent;
         FsArtSpectrum.BarColor = activeAccent;
+        UpdateFsAmbientColors();
 
         AmbientBackdropGlow.Background = new LinearGradientBrush
         {
@@ -892,6 +935,8 @@ public partial class MainWindow : Window
         if (_currentLyrics is not null)
         {
             _lastActiveLyricIdx = -1;
+            _flowDisplayedLyricLine1 = "";
+            _flowActiveWordRuns = null;
             SyncActiveLyricHighlight(_audio.PositionSeconds);
             if (FullscreenOverlay.IsVisible) PopulateFullscreenLyrics();
         }
@@ -985,7 +1030,6 @@ public partial class MainWindow : Window
                 UpdateNowPlayingUi();
             }
         };
-        FsDislikeBtn.Click += (_, _) => ToggleCurrentDislike();
         FsDownloadBtn.Click += (_, _) =>
         {
             if (_audio.CurrentTrack is { IsLocal: false } tr)
@@ -1078,6 +1122,7 @@ public partial class MainWindow : Window
         PrevBtn.Click += async (_, _) => await _audio.PreviousAsync();
         FsPrevBtn.Click += async (_, _) => await _audio.PreviousAsync();
         MiniPrevBtn.Click += async (_, _) => await _audio.PreviousAsync();
+        BestPartBtn.Click += (_, _) => JumpToBestPart();
 
         NextBtn.Click += async (_, _) => await _audio.NextAsync();
         FsNextBtn.Click += async (_, _) => await _audio.NextAsync();
@@ -1093,7 +1138,6 @@ public partial class MainWindow : Window
             if (_audio.CurrentTrack is { } playing) OpenTrackContextMenu(playing, null, NowMoreBtn, PlacementMode.Bottom);
         };
 
-        NowDislikeBtn.Click += (_, _) => ToggleCurrentDislike();
         NowLikeBtn.Click += (_, _) =>
         {
             if (_audio.CurrentTrack is { } tr)
@@ -1314,6 +1358,11 @@ public partial class MainWindow : Window
             MiniSeekSlider.InvalidateVisual();
             active = true;
         }
+        if (FullscreenOverlay.IsVisible)
+        {
+            AdvanceFullscreenAmbient(now);
+            active = true;
+        }
         if (!active) _visualMotionTimer.Stop();
     }
 
@@ -1327,12 +1376,6 @@ public partial class MainWindow : Window
         bool foregroundVisible = IsForegroundVisible;
         if (foregroundVisible != _lastForegroundVisible) UpdateWindowActivityState();
         _audio.TickMaintenance();
-        var podcastTrack = _audio.CurrentTrack;
-        if (podcastTrack?.IsPodcastEpisode == true && (DateTime.UtcNow - _lastPodcastProgressSaveUtc).TotalSeconds >= 15)
-        {
-            _lastPodcastProgressSaveUtc = DateTime.UtcNow;
-            _store.UpdatePodcastProgress(podcastTrack, _audio.PositionSeconds, _audio.DurationSeconds);
-        }
         if (!foregroundVisible) return;
         var desiredInterval = DesiredUiInterval;
         if (_uiTimer.Interval != desiredInterval) _uiTimer.Interval = desiredInterval;
@@ -1395,6 +1438,7 @@ public partial class MainWindow : Window
         DurTimeText.Text = TrackItem.FormatSeconds(dur);
         FsPosText.Text = PosTimeText.Text;
         FsDurText.Text = DurTimeText.Text;
+        UpdateBestPartUi(pos);
         UpdateDiscordActivityPreview();
 
         if (_audio.SleepRemaining is { } rem)
@@ -1472,19 +1516,17 @@ public partial class MainWindow : Window
         if (_audio.IsLoading)
         {
             SetMusicFlowLyrics("Waiting for audio…", "");
-            if (_flowLyricStatus is not null) _flowLyricStatus.IsVisible = false;
             return;
         }
         var data = _currentLyrics;
         if (data is null || data.Lines.Count == 0)
         {
             SetMusicFlowLyrics(data is null ? "Finding lyrics…" : "Lyrics not found yet", "");
-            if (_flowLyricStatus is not null) _flowLyricStatus.IsVisible = false;
             return;
         }
         if (!data.IsSynced)
         {
-            SetMusicFlowLyrics(GetDisplayLyricText(data.Lines[0]), data.Lines.Count > 1 ? GetDisplayLyricText(data.Lines[1]) : "");
+            SetMusicFlowLyrics(GetDisplayLyricText(data.Lines[0]), "");
             if (_flowLyricStatus is not null)
             {
                 _flowLyricStatus.Text = "Plain lyrics · not time-synced";
@@ -1499,7 +1541,7 @@ public partial class MainWindow : Window
         double adj = rawPosSec + offset;
 
         // Binary-search the absolute player clock on every tick. Seeking, resuming, and skipping
-        // jump directly to the correct row; brief per-line transitions only run when the active row changes.
+        // jump directly to the correct row; line and word transitions only run on real changes.
         int lo = 0, hi = data.Lines.Count;
         while (lo < hi)
         {
@@ -1508,29 +1550,43 @@ public partial class MainWindow : Window
             else hi = mid;
         }
         int active = lo - 1;
-        string flowLine1 = active >= 0 ? GetDisplayLyricText(data.Lines[active]) : "";
-        string flowLine2 = active + 1 < data.Lines.Count ? GetDisplayLyricText(data.Lines[active + 1]) : "";
-        SetMusicFlowLyrics(flowLine1, flowLine2);
-        UpdateWordSyncAnimations(data, active, adj);
 
-        if (active == _lastActiveLyricIdx) return;
-        _lastActiveLyricIdx = active;
-        var palette = ThemeManager.GetPalette(_store.Settings.Theme);
-        var dockMuted = new SolidColorBrush(palette.TextMuted);
-        var fsDim = new SolidColorBrush(Color.Parse("#D8FFFFFF"));
-        var fsNext = new SolidColorBrush(Color.Parse("#F2FFFFFF"));
+        bool autoFollow = DateTime.UtcNow >= _lyricManualScrollUntilUtc;
+        // Once the listener has rested, resume following even if they scrolled away earlier.
+        if (autoFollow)
+        {
+            _manuallyScrolledLyricViewers.Clear();
+        }
 
-        // Reapply distance-based dimming when the active row moves; this is event-driven, not a per-frame pulse.
-        for (int i = 0; i < _dockLyricBlocks.Count; i++) ApplyDockLyricStyle(i, active, dockMuted);
-        for (int i = 0; i < _fsLyricBlocks.Count; i++) ApplyFullscreenLyricStyle(i, active, fsDim, fsNext);
+        bool activeChanged = active != _lastActiveLyricIdx;
+        if (activeChanged)
+        {
+            _lastActiveLyricIdx = active;
+            var palette = ThemeManager.GetPalette(_store.Settings.Theme);
+            var dockMuted = new SolidColorBrush(palette.TextMuted);
 
-        if (active >= 0 && active < _dockLyricBlocks.Count) KeepLyricInComfortBand(_dockLyricBlocks[active], _dockLyricsScroller);
-        if (active >= 0 && active < _fsLyricBlocks.Count && FullscreenOverlay.IsVisible) KeepLyricInComfortBand(_fsLyricBlocks[active], FsLyricsScroller);
+            for (int i = 0; i < _dockLyricBlocks.Count; i++) ApplyDockLyricStyle(i, active, dockMuted);
+            for (int i = 0; i < _fsLyricBlocks.Count; i++) ApplyFullscreenLyricStyle(i, active);
+        }
+
+        // Autoscroll follows the active line once the user has rested, even if they scrolled
+        // away earlier. Re-enable follow after a short idle period and bring the line back.
+        if (autoFollow)
+        {
+            if (active >= 0 && active < _dockLyricBlocks.Count)
+                KeepLyricInComfortBand(_dockLyricBlocks[active], _dockLyricsScroller);
+            if (active >= 0 && active < _fsLyricRows.Count && FullscreenOverlay.IsVisible)
+                CenterLyricRow(_fsLyricRows[active], FsLyricsScroller);
+        }
+
+        // Highlighting is by whole line/sentence, so no per-word color refresh is needed.
+        SetFlowSyncedLine(data, active, adj);
     }
 
     private void RefreshLyricsAfterSeek()
     {
         _manuallyScrolledLyricViewers.Clear();
+        _lyricManualScrollUntilUtc = DateTime.MinValue;
         _lastActiveLyricIdx = -1;
         if (!_audio.IsLoading) SyncActiveLyricHighlight(_audio.PositionSeconds);
     }
@@ -1545,41 +1601,38 @@ public partial class MainWindow : Window
         return string.IsNullOrWhiteSpace(line.TranslatedText) ? line.Text : line.TranslatedText;
     }
 
-    private List<Run>? BuildWordSyncRuns(TextBlock block, LyricLine line)
+    private LyricWordRunState? BuildWordSyncRuns(TextBlock block, LyricLine line)
     {
-        if (_currentLyrics?.HasWordSync != true || _lyricsShowRomanized || !string.IsNullOrWhiteSpace(line.TranslatedText) || line.Words.Count < 2)
-            return null;
-        var inlines = block.Inlines;
-        if (inlines is null) return null;
-        inlines.Clear();
-        block.Text = string.Empty;
-        var runs = new List<Run>(line.Words.Count);
-        foreach (var word in line.Words)
-        {
-            var run = new Run(word.Text);
-            runs.Add(run);
-            inlines.Add(run);
-        }
-        return runs;
+        // Highlighting is by whole line/sentence only.
+        return null;
     }
 
-    private void ApplyWordSyncRuns(List<Run>? runs, IReadOnlyList<LyricWord> words, TextBlock block, double position, bool lineIsActive)
+    private void ApplyWordSyncRuns(LyricWordRunState? state, TextBlock block, double position, bool lineIsActive, bool officialWhite = false, bool accent = false)
     {
-        if (runs is null || words.Count == 0) return;
-        int wordIndex = -1;
+        if (state is null || state.Runs.Count == 0) return;
+        int sung = -1;
         if (lineIsActive)
-            for (int i = 0; i < words.Count; i++)
-            {
-                if (words[i].TimeSec > position) break;
-                wordIndex = i;
-            }
-        var baseBrush = block.Foreground ?? Brushes.White;
-        for (int i = 0; i < runs.Count; i++)
         {
-            runs[i].Foreground = !lineIsActive ? baseBrush
-                : i < wordIndex ? ResBrush("AccentBrush")
-                : i == wordIndex ? Brushes.White
-                : ResBrush("TextMutedBrush");
+            for (int i = 0; i < state.Starts.Count; i++)
+            {
+                if (state.Starts[i] > position) break;
+                sung = i;
+            }
+        }
+        if (state.LastActive == lineIsActive && state.LastSung == sung) return;
+        state.LastActive = lineIsActive;
+        state.LastSung = sung;
+
+        var baseBrush = officialWhite ? Brushes.White : (block.Foreground ?? Brushes.White);
+        var sungBrush = officialWhite ? Brushes.White : accent ? ResBrush("AccentBrush") : baseBrush;
+        var unsungBrush = officialWhite
+            ? new SolidColorBrush(Color.FromArgb(89, 255, 255, 255))
+            : ResBrush("TextMutedBrush");
+        for (int i = 0; i < state.Runs.Count; i++)
+        {
+            state.Runs[i].Foreground = !lineIsActive ? baseBrush
+                : i <= sung ? sungBrush
+                : unsungBrush;
         }
     }
 
@@ -1592,59 +1645,90 @@ public partial class MainWindow : Window
             int previous = _lastWordSyncActiveLine;
             if (previous >= 0 && previous < data.Lines.Count)
             {
-                if (previous < _dockLyricWordRuns.Count) ApplyWordSyncRuns(_dockLyricWordRuns[previous], data.Lines[previous].Words, _dockLyricBlocks[previous], position, false);
-                if (previous < _fsLyricWordRuns.Count) ApplyWordSyncRuns(_fsLyricWordRuns[previous], data.Lines[previous].Words, _fsLyricBlocks[previous], position, false);
+                if (previous < _dockLyricWordRuns.Count && previous < _dockLyricBlocks.Count)
+                    ApplyWordSyncRuns(_dockLyricWordRuns[previous], _dockLyricBlocks[previous], position, false, accent: true);
+                if (previous < _fsLyricWordRuns.Count && previous < _fsLyricBlocks.Count)
+                    ApplyWordSyncRuns(_fsLyricWordRuns[previous], _fsLyricBlocks[previous], position, false, officialWhite: true);
             }
             _lastWordSyncActiveLine = active;
         }
         if (active >= 0 && active < data.Lines.Count)
         {
-            if (active < _dockLyricWordRuns.Count) ApplyWordSyncRuns(_dockLyricWordRuns[active], data.Lines[active].Words, _dockLyricBlocks[active], position, true);
-            if (active < _fsLyricWordRuns.Count) ApplyWordSyncRuns(_fsLyricWordRuns[active], data.Lines[active].Words, _fsLyricBlocks[active], position, true);
+            if (active < _dockLyricWordRuns.Count && active < _dockLyricBlocks.Count)
+                ApplyWordSyncRuns(_dockLyricWordRuns[active], _dockLyricBlocks[active], position, true, accent: true);
+            if (active < _fsLyricWordRuns.Count && active < _fsLyricBlocks.Count)
+                ApplyWordSyncRuns(_fsLyricWordRuns[active], _fsLyricBlocks[active], position, true, officialWhite: true);
+        }
+    }
+
+    private void SetFlowSyncedLine(LyricsData data, int active, double position)
+    {
+        if (_activeNavKey != "flow") return;
+        if (_flowLyricsScroller is not null) _flowLyricsScroller.IsVisible = false;
+        if (_flowLyricLine2 is not null) _flowLyricLine2.IsVisible = false;
+        if (_flowLyricLine1 is null) return;
+        _flowLyricLine1.IsVisible = true;
+
+        if (active < 0 || active >= data.Lines.Count)
+        {
+            if (_flowDisplayedLyricLine1.Length > 0)
+            {
+                _flowDisplayedLyricLine1 = "";
+                _flowLyricLine1.Inlines?.Clear();
+                _flowLyricLine1.Text = "";
+                _flowActiveWordRuns = null;
+            }
+            return;
         }
 
-        if (active >= 0 && active < data.Lines.Count && _flowLyricLine1 is not null)
+        var line = data.Lines[active];
+        string text = GetDisplayLyricText(line);
+        if (string.IsNullOrWhiteSpace(text)) text = "♪";
+        if (!string.Equals(_flowDisplayedLyricLine1, text, StringComparison.Ordinal))
         {
-            var line = data.Lines[active];
-            bool hasWordTiming = _currentLyrics?.HasWordSync == true && !_lyricsShowRomanized && string.IsNullOrWhiteSpace(line.TranslatedText) && line.Words.Count >= 2;
-            if (hasWordTiming)
-            {
-                if (_flowWordSyncLine != active)
-                {
-                    var runs = BuildWordSyncRuns(_flowLyricLine1, line);
-                    _flowLyricWordRuns.Clear();
-                    if (runs is not null) _flowLyricWordRuns.AddRange(runs);
-                    _flowWordSyncLine = active;
-                }
-                ApplyWordSyncRuns(_flowLyricWordRuns, line.Words, _flowLyricLine1, position, true);
-                return;
-            }
-        }
-        if (_flowWordSyncLine >= 0 && _flowLyricLine1 is not null)
-        {
+            _flowDisplayedLyricLine1 = text;
             _flowLyricLine1.Inlines?.Clear();
-            _flowLyricLine1.Text = active >= 0 && active < data.Lines.Count ? GetDisplayLyricText(data.Lines[active]) : "";
-            _flowLyricWordRuns.Clear();
-            _flowWordSyncLine = -1;
+            _flowLyricLine1.Text = text;
+            _flowActiveWordRuns = BuildWordSyncRuns(_flowLyricLine1, line);
+        }
+        if (_flowActiveWordRuns is not null)
+        {
+            ApplyWordSyncRuns(_flowActiveWordRuns, _flowLyricLine1, position, true, accent: true);
+            return;
+        }
+        if (_flowLyricLine1.Inlines is { Count: 0 } && _flowLyricLine1.Text != text)
+        {
+            _flowLyricLine1.Text = text;
         }
     }
 
     private void SetMusicFlowLyrics(string first, string second)
     {
-        if (_flowLyricLine1 is not null && _flowDisplayedLyricLine1 != first)
+        if (_flowLyricsScroller is not null) _flowLyricsScroller.IsVisible = false;
+        if (_flowLyricStatus is not null) _flowLyricStatus.IsVisible = false;
+        if (_flowLyricLine1 is not null)
         {
-            _flowDisplayedLyricLine1 = first;
-            _flowLyricLine1.Opacity = 1;
-            _flowLyricLine1.FontSize = 25;
-            _flowLyricLine1.Inlines?.Clear();
-            _flowLyricLine1.Text = first;
+            bool show = !string.IsNullOrEmpty(first);
+            if (_flowLyricLine1.IsVisible != show) _flowLyricLine1.IsVisible = show;
+            if (_flowDisplayedLyricLine1 != first)
+            {
+                _flowDisplayedLyricLine1 = first;
+                _flowActiveWordRuns = null;
+                _flowLyricLine1.Opacity = 1;
+                _flowLyricLine1.Inlines?.Clear();
+                _flowLyricLine1.Text = first;
+            }
         }
-        if (_flowLyricLine2 is not null && _flowDisplayedLyricLine2 != second)
+        if (_flowLyricLine2 is not null)
         {
-            _flowDisplayedLyricLine2 = second;
-            _flowLyricLine2.Opacity = 0.82;
-            _flowLyricLine2.FontSize = 16;
-            _flowLyricLine2.Text = second;
+            bool show = !string.IsNullOrEmpty(second);
+            if (_flowLyricLine2.IsVisible != show) _flowLyricLine2.IsVisible = show;
+            if (_flowDisplayedLyricLine2 != second)
+            {
+                _flowDisplayedLyricLine2 = second;
+                _flowLyricLine2.Opacity = 0.82;
+                _flowLyricLine2.Text = second;
+            }
         }
     }
 
@@ -1663,38 +1747,59 @@ public partial class MainWindow : Window
         block.Opacity = current ? 1.0 : distance == 1 ? 0.82 : distance == 2 ? 0.58 : distance == 3 ? 0.40 : 0.28;
     }
 
-    private void ApplyFullscreenLyricStyle(int index, int active, IBrush dim, IBrush next)
+    private static (double Opacity, double Scale) OfficialLyricLook(int distance)
     {
-        if (index < 0 || index >= _fsLyricBlocks.Count) return;
-        var block = _fsLyricBlocks[index];
-        int distance = active < 0 ? int.MaxValue : Math.Abs(index - active);
+        if (distance == 0) return (1.0, 1.02);
+        int steps = Math.Max(0, distance - 1);
+        return (Math.Max(0.38 - 0.10 * steps, 0.18), Math.Max(0.95 - 0.03 * steps, 0.88));
+    }
+
+    private void ApplyFullscreenLyricStyle(int index, int active, bool compact = false)
+    {
+        IReadOnlyList<TextBlock> blocks = compact ? _flowSyncedBlocks : _fsLyricBlocks;
+        IReadOnlyList<Border> rows = compact ? _flowSyncedRows : _fsLyricRows;
+        if (index < 0 || index >= blocks.Count || index >= rows.Count) return;
+        var block = blocks[index];
+        var row = rows[index];
+        int distance = active < 0 ? 999 : Math.Abs(index - active);
         bool current = distance == 0;
-        var palette = ThemeManager.GetPalette(_store.Settings.Theme);
-        var accent = palette.Accent;
-        block.Foreground = current ? Brushes.White : distance == 1 ? next : dim;
-        block.Background = Brushes.Transparent;
-        block.FontWeight = current ? FontWeight.ExtraBold : FontWeight.Bold;
-        block.FontSize = current ? 32 : distance == 1 ? 22 : distance == 2 ? 19 : 17;
-        block.Effect = current
-            ? new DropShadowEffect { Color = Color.FromArgb(145, accent.R, accent.G, accent.B), BlurRadius = 22, OffsetX = 0, OffsetY = 0, Opacity = 0.82 }
-            : null;
-        block.Opacity = current ? 1.0 : distance == 1 ? 0.78 : distance == 2 ? 0.55 : distance == 3 ? 0.36 : 0.22;
+        var (opacity, scale) = OfficialLyricLook(distance);
+        // Do not restart every row's spring on every line change. Only the rows whose
+        // visual value actually changed should animate; this keeps scrolling smooth.
+        if (Math.Abs(row.Opacity - opacity) > 0.001) row.Opacity = opacity;
+        if (!_lyricRowScales.TryGetValue(row, out double currentScale) || Math.Abs(currentScale - scale) > 0.001)
+        {
+            row.RenderTransform = TransformOperations.Parse(FormattableString.Invariant($"scale({scale:0.####})"));
+            _lyricRowScales[row] = scale;
+        }
+        block.Foreground = Brushes.White;
+        if (current && block.Effect is null)
+            block.Effect = new DropShadowEffect { Color = Colors.White, BlurRadius = 20, OffsetX = 0, OffsetY = 0, Opacity = 0.45 };
+        else if (!current && block.Effect is not null)
+            block.Effect = null;
     }
 
     private async void OnTrackChangedUi(TrackItem? track)
     {
-        if (track?.IsPodcastEpisode == true) _store.RestorePodcastEpisode(track.Id);
         _lyricsFetchCts?.Cancel();
         _lyricsFetchCts?.Dispose();
         _lyricsFetchCts = track is null ? null : new CancellationTokenSource();
+        _bestPartCts?.Cancel();
+        _bestPartCts?.Dispose();
+        _bestPartCts = track is null ? null : new CancellationTokenSource();
+        _bestPartTrackId = track?.Id;
+        _bestPartHeat = null;
+        _bestPartStartMs = null;
+        SetBestPartHostVisible(false);
         _currentLyrics = null;
         _manuallyScrolledLyricViewers.Clear();
+        _lyricManualScrollUntilUtc = DateTime.MinValue;
         _currentDna = null;
         _relatedTracks = new();
         _lastActiveLyricIdx = -1;
         _lastWordSyncActiveLine = -1;
-        _flowWordSyncLine = -1;
-        _flowLyricWordRuns.Clear();
+        ClearFlowSyncedRows();
+        _flowSyncedLyrics = null;
         _autoLyricsRetryTrackId = null;
         SetMusicFlowLyrics("Finding lyrics…", "");
         UpdateNowPlayingUi();
@@ -1712,10 +1817,12 @@ public partial class MainWindow : Window
             return;
         }
 
-        // Start art and lyrics together so one slow thumbnail request can't delay lyric retrieval.
+        // Start art, lyrics, and Best Part together so one slow request cannot delay the others.
         var lyricsTask = _lyricsFetchCts is { } pendingLyrics
             ? FetchAndApplyLyricsAsync(track, pendingLyrics.Token)
             : Task.CompletedTask;
+        if (!track.IsLocal && _bestPartCts is { } pendingBestPart)
+            _ = LoadBestPartAsync(track, pendingBestPart.Token);
         var bmp = await ImageCache.LoadAsync(InnertubeParsers.UpgradeThumb(track.Thumbnail, 1200), _yt.SharedHttp, _store.ArtCacheDir, decodeWidth: 1200);
         if (_audio.CurrentTrack?.Id == track.Id)
         {
@@ -1749,6 +1856,102 @@ public partial class MainWindow : Window
                 nowStack.Children.Add(SectionCard("About the track", dna.TrackStory));
                 _dockDnaCardAdded = true;
             }
+        }
+    }
+
+    private async Task LoadBestPartAsync(TrackItem track, CancellationToken ct)
+    {
+        try
+        {
+            var heat = await _bestPartSvc.GetHeatmapAsync(track.Id, ct);
+            if (ct.IsCancellationRequested || _audio.CurrentTrack?.Id != track.Id) return;
+            _bestPartHeat = heat;
+            UpdateBestPartForTrack(track);
+        }
+        catch (OperationCanceledException) { }
+        catch { }
+    }
+
+    private void UpdateBestPartForTrack(TrackItem track)
+    {
+        if (_bestPartTrackId != track.Id) return;
+        double durationSeconds = _audio.DurationSeconds > 1 ? _audio.DurationSeconds : track.DurationSeconds;
+        long durationMs = (long)Math.Round(Math.Max(0, durationSeconds) * 1000.0);
+        if (durationMs <= 0 && _bestPartHeat is not null) durationMs = _bestPartHeat.DurationMs;
+        var lyricLines = BestPart.FromLyrics(_currentLyrics);
+        _bestPartStartMs = BestPart.PickStartMs(_bestPartHeat, lyricLines, durationMs);
+        UpdateBestPartUi();
+    }
+
+    private void UpdateBestPartUi(double? positionOverride = null)
+    {
+        bool show = false;
+        if (_bestPartStartMs is { } startMs && _audio.CurrentTrack is { } track &&
+            track.Id == _bestPartTrackId && !track.IsLocal)
+        {
+            double position = positionOverride ?? _audio.PositionSeconds;
+            show = position < startMs / 1000.0 - 0.4;
+        }
+        SetBestPartHostVisible(show);
+    }
+
+    private void ConfigureBestPartTransitions()
+    {
+        var ease = new CubicEaseOut();
+        BestPartHost.Transitions = new Transitions
+        {
+            new DoubleTransition { Property = Layoutable.WidthProperty, Duration = TimeSpan.FromMilliseconds(340), Easing = ease },
+            new ThicknessTransition { Property = Decorator.MarginProperty, Duration = TimeSpan.FromMilliseconds(340), Easing = ease },
+            new DoubleTransition { Property = Visual.OpacityProperty, Duration = TimeSpan.FromMilliseconds(260), Easing = ease },
+        };
+        BestPartBtn.Transitions = new Transitions
+        {
+            new DoubleTransition { Property = Visual.OpacityProperty, Duration = TimeSpan.FromMilliseconds(240), Easing = ease },
+            new TransformOperationsTransition { Property = Visual.RenderTransformProperty, Duration = TimeSpan.FromMilliseconds(360), Easing = new SpringEasing { Mass = 1, Stiffness = 420, Damping = 2 * 0.86 * Math.Sqrt(420) } },
+        };
+        BestPartHost.Width = 0;
+        BestPartHost.Margin = new Thickness(-6, 0);
+        BestPartHost.Opacity = 0;
+        BestPartHost.IsHitTestVisible = false;
+        BestPartBtn.Opacity = 0;
+        BestPartBtn.RenderTransformOrigin = new RelativePoint(0.5, 0.5, RelativeUnit.Relative);
+        BestPartBtn.RenderTransform = TransformOperations.Parse("scale(0.82)");
+        BestPartBtn.IsVisible = true;
+        _bestPartShown = false;
+    }
+
+    private void RefreshBestPartButtonWidth()
+    {
+        // Measure the real button, not a guessed width. The host starts at width 0, so its
+        // normal layout pass cannot supply a useful child width while hidden.
+        BestPartBtn.Measure(Size.Infinity);
+        double width = BestPartBtn.DesiredSize.Width;
+        if (!double.IsFinite(width) || width <= 0) width = BestPartBtn.Bounds.Width;
+        if (!double.IsFinite(width) || width <= 0) return;
+        _bestPartButtonWidth = Math.Ceiling(width);
+        if (_bestPartShown) BestPartHost.Width = _bestPartButtonWidth;
+    }
+
+    private void SetBestPartHostVisible(bool show)
+    {
+        if (_bestPartShown == show) return;
+        if (show && _bestPartButtonWidth <= 0) RefreshBestPartButtonWidth();
+        _bestPartShown = show;
+        BestPartHost.Width = show ? _bestPartButtonWidth : 0;
+        BestPartHost.Margin = show ? new Thickness(0) : new Thickness(-6, 0);
+        BestPartHost.Opacity = show ? 1 : 0;
+        BestPartHost.IsHitTestVisible = show;
+        BestPartBtn.Opacity = show ? 1 : 0;
+        BestPartBtn.RenderTransform = TransformOperations.Parse(show ? "scale(1)" : "scale(0.82)");
+    }
+
+    private void JumpToBestPart()
+    {
+        if (_bestPartStartMs is { } targetMs && _audio.CurrentTrack is { } track && track.Id == _bestPartTrackId)
+        {
+            _audio.Seek(targetMs / 1000.0);
+            RefreshLyricsAfterSeek();
+            ShowToast("Jumped to the best part");
         }
     }
 
@@ -1788,8 +1991,14 @@ public partial class MainWindow : Window
         if (FullscreenOverlay.IsVisible)
         {
             FsLyricsStack.Children.Clear();
+            _fsLyricBlocks.Clear();
+            _fsLyricRows.Clear();
+            _fsLyricWordRuns.Clear();
+            _lyricRowScales.Clear();
             FsLyricsStack.Children.Add(BuildLyricsLoadingSkeleton(fullscreen: true));
         }
+        ClearFlowSyncedRows();
+        SetMusicFlowLyrics("Refreshing lyrics…", "");
         ShowToast("Refreshing lyrics…");
         await FetchAndApplyLyricsAsync(track, _lyricsFetchCts.Token, forceRefresh: true);
     }
@@ -1801,6 +2010,7 @@ public partial class MainWindow : Window
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
         catch { lyrics = new LyricsData { VideoId = track.Id, Provider = "None" }; }
         ApplyConservativeVideoIntroAlignment(track, lyrics);
+        EnsureLyricLineEnds(lyrics);
         if (!string.IsNullOrEmpty(_store.Settings.TranslateLyricsTo) && lyrics.Lines.Count > 0)
         {
             try { await _lyricsSvc.TranslateLyricsAsync(lyrics, _store.Settings.TranslateLyricsTo, _store.Settings, ct); }
@@ -1808,17 +2018,39 @@ public partial class MainWindow : Window
         }
         if (ct.IsCancellationRequested || _audio.CurrentTrack?.Id != track.Id) return;
         _currentLyrics = lyrics;
+        if (_audio.CurrentTrack is { } bestPartTrack && bestPartTrack.Id == _bestPartTrackId)
+            UpdateBestPartForTrack(bestPartTrack);
         _lyricsShowRomanized = false;
         _lastActiveLyricIdx = -1;
         _lastWordSyncActiveLine = -1;
-        _flowWordSyncLine = -1;
-        _flowLyricWordRuns.Clear();
+        ClearFlowSyncedRows();
         PopulateFullscreenLyrics();
         if (_dockOpen && (_dockTab == "lyrics" || _dockTab == "now")) RenderRightDock();
         if (!track.IsLocal && !lyrics.IsInstrumental && (lyrics.Lines.Count == 0 || !lyrics.IsSynced) && _autoLyricsRetryTrackId != track.Id)
         {
             _autoLyricsRetryTrackId = track.Id;
             _ = RetryMissingLyricsQuietlyAsync(track, ct);
+        }
+    }
+
+    private static void EnsureLyricLineEnds(LyricsData lyrics)
+    {
+        if (!lyrics.IsSynced) return;
+        for (int i = 0; i < lyrics.Lines.Count; i++)
+        {
+            var line = lyrics.Lines[i];
+            if (line.TimeSec is not double start) continue;
+            if (line.EndSec is double end && end > start + 0.05) continue;
+            double? next = null;
+            for (int j = i + 1; j < lyrics.Lines.Count; j++)
+            {
+                if (lyrics.Lines[j].TimeSec is double nextStart && nextStart > start)
+                {
+                    next = nextStart;
+                    break;
+                }
+            }
+            line.EndSec = next ?? start + 6.0;
         }
     }
 
@@ -1878,30 +2110,12 @@ public partial class MainWindow : Window
         _currentLyrics = null;
         _lastActiveLyricIdx = -1;
         _lastWordSyncActiveLine = -1;
-        _flowWordSyncLine = -1;
-        _flowLyricWordRuns.Clear();
+        ClearFlowSyncedRows();
+        SetMusicFlowLyrics("Finding lyrics…", "");
         PopulateFullscreenLyrics();
         if (_dockOpen && _dockTab == "lyrics") RenderRightDock();
         ShowToast($"Retrying lyrics for {track.Title}…");
         await FetchAndApplyLyricsAsync(track, cts.Token, forceRefresh: true);
-    }
-
-    private void ToggleCurrentDislike()
-    {
-        if (_audio.CurrentTrack is { } track) ToggleDislikeTrack(track);
-    }
-
-    private void ToggleDislikeTrack(TrackItem track)
-    {
-        bool disliked = _store.ToggleDislike(track, _yt);
-        _audio.RemoveDiscoveryExcludedQueuedTracks();
-        ShowToast(disliked ? "Song disliked and removed from recommendations" : "Removed from disliked songs");
-        UpdateNowPlayingUi();
-        if (disliked && _audio.CurrentTrack?.Id == track.Id) _ = _audio.NextAsync();
-        if (_activeNavKey == "search" && !string.IsNullOrWhiteSpace(_activeSearchQuery))
-            _ = ExecuteSearchViewAsync(_activeSearchQuery, _activeSearchFilter);
-        else if (_activeNavKey == "home")
-            _ = LoadHomeViewAsync(_activeMoodParams, _activeMoodBrowseId);
     }
 
     private void UpdateNowPlayingUi()
@@ -1960,11 +2174,6 @@ public partial class MainWindow : Window
         NowLikeIcon.Foreground = liked ? new SolidColorBrush(accent) : new SolidColorBrush(pal.TextSecondary);
         FsLikeIcon.Data = liked ? Icons.HeartFilled : Icons.HeartOutline;
         FsLikeIcon.Foreground = liked ? new SolidColorBrush(accent) : Brushes.White;
-        bool disliked = tr is not null && _store.IsDisliked(tr.Id);
-        NowDislikeIcon.Data = disliked ? Icons.ThumbDownFilled : Icons.ThumbDownOutline;
-        FsDislikeIcon.Data = disliked ? Icons.ThumbDownFilled : Icons.ThumbDownOutline;
-        NowDislikeIcon.Foreground = disliked ? new SolidColorBrush(Color.Parse("#FF5A65")) : new SolidColorBrush(pal.TextSecondary);
-        FsDislikeIcon.Foreground = disliked ? new SolidColorBrush(Color.Parse("#FF5A65")) : Brushes.White;
 
         bool dl = tr is not null && _store.IsDownloaded(tr.Id);
         NowDownloadIcon.Data = dl ? Icons.CheckCircle : Icons.Download;
@@ -2082,13 +2291,14 @@ public partial class MainWindow : Window
     {
         var map = new (string Key, Button Btn)[]
         {
-            ("home", NavHomeBtn), ("explore", NavExploreBtn), ("flow", NavFlowBtn), ("eq", NavEqBtn),
-            ("podcasts", NavPodcastsBtn), ("library", NavLibraryBtn), ("liked", NavLikedBtn), ("downloads", NavDownloadsBtn),
+            ("home", NavHomeBtn), ("explore", NavExploreBtn), ("flow", NavFlowBtn), ("podcasts", NavPodcastsBtn), ("eq", NavEqBtn),
+            ("library", NavLibraryBtn), ("liked", NavLikedBtn), ("downloads", NavDownloadsBtn),
             ("local", NavLocalBtn), ("spotify", NavSpotifyBtn), ("stats", NavStatsBtn), ("about", NavAboutBtn), ("settings", NavSettingsBtn),
         };
         foreach (var (k, btn) in map)
         {
-            bool active = key == k || (k == "explore" && key == "search");
+            bool active = key == k || (k == "explore" && key == "search")
+                || (k == "podcasts" && key.StartsWith("podcast:", StringComparison.Ordinal));
             if (active) btn.Classes.Add("navActive");
             else btn.Classes.Remove("navActive");
         }
@@ -2275,20 +2485,147 @@ public partial class MainWindow : Window
     private void ToggleFullscreenOverlay(bool show)
     {
         FullscreenOverlay.IsVisible = show;
-        if (show) PopulateFullscreenLyrics();
+        if (show)
+        {
+            _fsAmbientStart = DateTime.UtcNow;
+            _manuallyScrolledLyricViewers.Remove(FsLyricsScroller);
+            ApplyFullscreenLyricsMode();
+            PopulateFullscreenLyrics();
+            SyncActiveLyricHighlight(_audio.PositionSeconds);
+            if (!IsResourceSaverActive)
+            {
+                EnsureVisualMotionTimerRunning();
+                AdvanceFullscreenAmbient(DateTime.UtcNow);
+            }
+        }
+    }
+
+    private void SetFullscreenLyricsOnly(bool lyricsOnly)
+    {
+        _fsLyricsOnly = lyricsOnly;
+        ApplyFullscreenLyricsMode();
+        _manuallyScrolledLyricViewers.Remove(FsLyricsScroller);
+        _lastActiveLyricIdx = -1;
+        SyncActiveLyricHighlight(_audio.PositionSeconds);
+    }
+
+    private void ApplyFullscreenLyricsMode()
+    {
+        bool lyricsOnly = _fsLyricsOnly;
+        if (FsLeftPane is not null) FsLeftPane.IsVisible = !lyricsOnly;
+        if (FsContentGrid is not null)
+        {
+            FsContentGrid.ColumnDefinitions = ColumnDefinitions.Parse(lyricsOnly ? "*" : "410,*");
+            Grid.SetColumn(FsLyricsPane, lyricsOnly ? 0 : 1);
+        }
+        if (FsLyricsPane is not null)
+        {
+            FsLyricsPane.Margin = lyricsOnly ? new Thickness(0, 18, 0, 0) : new Thickness(34, 0, 0, 0);
+            FsLyricsPane.Background = new SolidColorBrush(Color.FromArgb(lyricsOnly ? (byte)0 : (byte)14, 255, 255, 255));
+        }
+        if (FsModeArtBtn is not null)
+        {
+            FsModeArtBtn.Background = new SolidColorBrush(Color.Parse(lyricsOnly ? "#10FFFFFF" : "#28FFFFFF"));
+            FsModeArtBtn.Foreground = new SolidColorBrush(Color.Parse(lyricsOnly ? "#B8FFFFFF" : "#FFFFFF"));
+        }
+        if (FsModeLyricsBtn is not null)
+        {
+            FsModeLyricsBtn.Background = new SolidColorBrush(Color.Parse(lyricsOnly ? "#28FFFFFF" : "#10FFFFFF"));
+            FsModeLyricsBtn.Foreground = new SolidColorBrush(Color.Parse(lyricsOnly ? "#FFFFFF" : "#B8FFFFFF"));
+        }
+    }
+
+    private void InitializeFsAmbientLayer()
+    {
+        if (FsAmbientLayer is null) return;
+        FsAmbientLayer.Children.Clear();
+        _fsAmbientGlows.Clear();
+        for (int i = 0; i < 3; i++)
+        {
+            var ellipse = new Avalonia.Controls.Shapes.Ellipse
+            {
+                IsHitTestVisible = false,
+                Opacity = 0.95,
+                // The radial gradient already has soft edges. A 120px blur on three
+                // full-window ellipses made fullscreen lyric scrolling stutter.
+                Fill = new RadialGradientBrush
+                {
+                    GradientStops = new GradientStops
+                    {
+                        new GradientStop(Colors.Transparent, 0),
+                        new GradientStop(Colors.Transparent, 1),
+                    },
+                },
+            };
+            FsAmbientLayer.Children.Add(ellipse);
+            _fsAmbientGlows.Add(ellipse);
+        }
+        UpdateFsAmbientColors();
+        FsModeArtBtn.Click += (_, _) => SetFullscreenLyricsOnly(false);
+        FsModeLyricsBtn.Click += (_, _) => SetFullscreenLyricsOnly(true);
+    }
+
+    private void UpdateFsAmbientColors()
+    {
+        if (_fsAmbientGlows.Count == 0) return;
+        var pal = ThemeManager.GetPalette(_store.Settings.Theme);
+        Color[] colors = { pal.Accent, pal.Accent2, Color.FromArgb(255, 112, 168, 255) };
+        byte[] alphas = { 78, 56, 42 };
+        for (int i = 0; i < _fsAmbientGlows.Count; i++)
+        {
+            var c = colors[Math.Min(i, colors.Length - 1)];
+            var alpha = alphas[Math.Min(i, alphas.Length - 1)];
+            if (_fsAmbientGlows[i].Fill is RadialGradientBrush brush)
+            {
+                brush.GradientStops = new GradientStops
+                {
+                    new GradientStop(Color.FromArgb(alpha, c.R, c.G, c.B), 0),
+                    new GradientStop(Color.FromArgb((byte)(alpha * 0.45), c.R, c.G, c.B), 0.55),
+                    new GradientStop(Color.FromArgb(0, c.R, c.G, c.B), 1),
+                };
+            }
+        }
+        if (FsAmbientLayer is not null)
+            FsAmbientLayer.IsVisible = !IsResourceSaverActive;
+    }
+
+    private void AdvanceFullscreenAmbient(DateTime now)
+    {
+        if (FsAmbientLayer is null || _fsAmbientGlows.Count == 0) return;
+        // Slow ambience does not need a new frame every 16ms. Leave that time to lyrics.
+        if ((now - _fsAmbientLastFrameUtc).TotalMilliseconds < 33) return;
+        _fsAmbientLastFrameUtc = now;
+        double width = FsAmbientLayer.Bounds.Width;
+        double height = FsAmbientLayer.Bounds.Height;
+        if (width <= 1 || height <= 1) return;
+        double t = (now - _fsAmbientStart).TotalSeconds;
+        double diameter = Math.Max(width, height) * 1.18;
+        double[] xs = { 0.28 + 0.15 * Math.Sin(t * 0.26), 0.72 + 0.14 * Math.Cos(t * 0.22), 0.50 + 0.18 * Math.Sin(t * 0.19 + 1.1) };
+        double[] ys = { 0.30 + 0.12 * Math.Cos(t * 0.21), 0.68 + 0.12 * Math.Sin(t * 0.25), 0.45 + 0.14 * Math.Cos(t * 0.24 + 0.7) };
+        for (int i = 0; i < _fsAmbientGlows.Count; i++)
+        {
+            var glow = _fsAmbientGlows[i];
+            if (Math.Abs(glow.Width - diameter) > 0.5) { glow.Width = diameter; glow.Height = diameter; }
+            Canvas.SetLeft(glow, width * xs[i] - diameter / 2);
+            Canvas.SetTop(glow, height * ys[i] - diameter / 2);
+        }
     }
 
     private void PopulateFullscreenLyrics()
     {
         FsLyricsStack.Children.Clear();
         _fsLyricBlocks.Clear();
+        _fsLyricRows.Clear();
         _fsLyricWordRuns.Clear();
+        _lyricRowScales.Clear();
+        _lastActiveLyricIdx = -1;
+        _lastWordSyncActiveLine = -1;
         if (_audio.CurrentTrack is null)
         {
             FsLyricsStack.Children.Add(new TextBlock
             {
                 Text = "Play a song to view lyrics",
-                FontSize = 20,
+                FontSize = 24,
                 FontWeight = FontWeight.Bold,
                 Foreground = new SolidColorBrush(Color.Parse("#80FFFFFF")),
             });
@@ -2304,7 +2641,7 @@ public partial class MainWindow : Window
             FsLyricsStack.Children.Add(new TextBlock
             {
                 Text = "No lyrics found yet. Use the refresh button above to try again.",
-                FontSize = 18,
+                FontSize = 22,
                 FontWeight = FontWeight.Medium,
                 Foreground = new SolidColorBrush(Color.Parse("#B0FFFFFF")),
                 TextWrapping = TextWrapping.Wrap,
@@ -2319,39 +2656,133 @@ public partial class MainWindow : Window
                 FontSize = 12,
                 FontWeight = FontWeight.SemiBold,
                 Foreground = new SolidColorBrush(Color.Parse("#C0FFFFFF")),
-                Margin = new Thickness(0, 0, 0, 4),
+                Margin = new Thickness(0, 0, 0, 10),
             });
+            var plain = string.Join("\n", _currentLyrics.Lines.Select(GetDisplayLyricText));
+            FsLyricsStack.Children.Add(new TextBlock
+            {
+                Text = plain,
+                FontSize = 32,
+                FontWeight = FontWeight.SemiBold,
+                LineHeight = 46,
+                Foreground = new SolidColorBrush(Color.Parse("#EDFFFFFF")),
+                TextWrapping = TextWrapping.Wrap,
+                TextAlignment = TextAlignment.Left,
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+            });
+            return;
         }
         foreach (var line in _currentLyrics.Lines)
-        {
-            var captured = line;
-            var tb = new TextBlock
-            {
-                Text = GetDisplayLyricText(line),
-                FontSize = 20,
-                FontWeight = FontWeight.Bold,
-                Foreground = new SolidColorBrush(Color.Parse("#D8FFFFFF")),
-                Background = Brushes.Transparent,
-                HorizontalAlignment = HorizontalAlignment.Stretch,
-                TextAlignment = TextAlignment.Left,
-                Margin = new Thickness(8, 4),
-                Transitions = new Transitions
-                {
-                    new DoubleTransition { Property = Visual.OpacityProperty, Duration = TimeSpan.FromMilliseconds(240), Easing = new CubicEaseOut() },
-                    new DoubleTransition { Property = TextBlock.FontSizeProperty, Duration = TimeSpan.FromMilliseconds(240), Easing = new CubicEaseOut() },
-                },
-                TextWrapping = TextWrapping.Wrap,
-                Cursor = new Cursor(StandardCursorType.Hand),
-            };
-            tb.PointerPressed += (_, _) =>
-            {
-                if (captured.TimeSec is double ts) SeekToLyricTime(ts);
-            };
-            _fsLyricBlocks.Add(tb);
-            _fsLyricWordRuns.Add(BuildWordSyncRuns(tb, line));
-            FsLyricsStack.Children.Add(tb);
-        }
+            AddSyncedLyricRow(FsLyricsStack, _fsLyricRows, _fsLyricBlocks, _fsLyricWordRuns, line, compact: false);
+    }
+
+    private void ClearFlowSyncedRows()
+    {
+        _flowSyncedBlocks.Clear();
+        _flowSyncedRows.Clear();
+        _flowSyncedRuns.Clear();
+        _flowLyricsStack?.Children.Clear();
+    }
+
+    internal void ResetFlowLyricsUi()
+    {
+        _flowSyncedLyrics = null;
+        _flowSyncedBlocks.Clear();
+        _flowSyncedRows.Clear();
+        _flowSyncedRuns.Clear();
+        _flowLyricsStack?.Children.Clear();
+        _flowDisplayedLyricLine1 = "";
+        _flowDisplayedLyricLine2 = "";
+        _flowActiveWordRuns = null;
         _lastActiveLyricIdx = -1;
+        _lastWordSyncActiveLine = -1;
+        if (_flowLyricLine1 is not null) { _flowLyricLine1.Inlines?.Clear(); _flowLyricLine1.Text = ""; _flowLyricLine1.IsVisible = false; }
+        if (_flowLyricLine2 is not null) { _flowLyricLine2.Text = ""; _flowLyricLine2.IsVisible = false; }
+        if (_flowLyricStatus is not null) _flowLyricStatus.IsVisible = false;
+        if (_flowLyricsScroller is not null) _flowLyricsScroller.IsVisible = false;
+    }
+
+    private void EnsureFlowSyncedRows(LyricsData data)
+    {
+        if (ReferenceEquals(_flowSyncedLyrics, data) && _flowSyncedBlocks.Count == data.Lines.Count) return;
+        _flowSyncedLyrics = data;
+        ClearFlowSyncedRows();
+        if (_flowLyricsStack is null) return;
+        foreach (var line in data.Lines)
+            AddSyncedLyricRow(_flowLyricsStack, _flowSyncedRows, _flowSyncedBlocks, _flowSyncedRuns, line, compact: true);
+        _lastWordSyncActiveLine = -1;
+    }
+
+    private void ShowFlowSyncedView()
+    {
+        if (_flowLyricsScroller is not null) _flowLyricsScroller.IsVisible = true;
+        if (_flowLyricLine1 is not null) _flowLyricLine1.IsVisible = false;
+        if (_flowLyricLine2 is not null) _flowLyricLine2.IsVisible = false;
+        if (_flowLyricStatus is not null) _flowLyricStatus.IsVisible = false;
+        UpdateMusicFlowLyricWidth();
+    }
+
+    private void AddSyncedLyricRow(StackPanel host, List<Border> rows, List<TextBlock> blocks, List<LyricWordRunState?> wordRuns, LyricLine line, bool compact)
+    {
+        var captured = line;
+        string text = GetDisplayLyricText(line);
+        if (string.IsNullOrWhiteSpace(text)) text = "♪";
+        var tb = new TextBlock
+        {
+            Text = text,
+            FontSize = compact ? 19 : 44,
+            FontWeight = FontWeight.ExtraBold,
+            Foreground = Brushes.White,
+            TextWrapping = TextWrapping.Wrap,
+            TextAlignment = TextAlignment.Left,
+            LineHeight = compact ? 28 : 62,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+        };
+        var row = new Border
+        {
+            Background = Brushes.Transparent,
+            CornerRadius = new CornerRadius(compact ? 10 : 14),
+            Padding = compact ? new Thickness(6, 12) : new Thickness(12, 18),
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            Child = tb,
+            Cursor = new Cursor(StandardCursorType.Hand),
+            Opacity = 0.38,
+            RenderTransformOrigin = new RelativePoint(0, 0.5, RelativeUnit.Relative),
+            RenderTransform = TransformOperations.Parse("scale(0.95)"),
+            Transitions = new Transitions
+            {
+                new DoubleTransition { Property = Visual.OpacityProperty, Duration = TimeSpan.FromMilliseconds(320), Easing = new SpringEasing { Mass = 1, Stiffness = 600, Damping = 2 * 1.0 * Math.Sqrt(600) } },
+                new TransformOperationsTransition { Property = Visual.RenderTransformProperty, Duration = TimeSpan.FromMilliseconds(400), Easing = new SpringEasing { Mass = 1, Stiffness = 420, Damping = 2 * 0.86 * Math.Sqrt(420) } },
+            },
+        };
+        row.PointerEntered += (_, _) => row.Background = new SolidColorBrush(Color.FromArgb(18, 255, 255, 255));
+        row.PointerExited += (_, _) => row.Background = Brushes.Transparent;
+        if (captured.TimeSec is double ts)
+        {
+            row.PointerPressed += (_, ev) =>
+            {
+                if (ev.GetCurrentPoint(row).Properties.IsLeftButtonPressed) SeekToLyricTime(ts);
+            };
+        }
+        var runs = BuildWordSyncRuns(tb, captured);
+        rows.Add(row);
+        blocks.Add(tb);
+        wordRuns.Add(runs);
+        host.Children.Add(row);
+    }
+
+    private void CenterLyricRow(Control row, ScrollViewer? viewer)
+    {
+        if (viewer is null || viewer.Viewport.Height <= 1 || _activeScrollBarDragPointer is not null
+            || _manuallyScrolledLyricViewers.Contains(viewer)) return;
+        var origin = row.TranslatePoint(new Point(0, 0), viewer);
+        if (origin is null) return;
+        double target = viewer.Offset.Y + origin.Value.Y + row.Bounds.Height / 2 - viewer.Viewport.Height / 2;
+        double maxY = Math.Max(0, viewer.Extent.Height - viewer.Viewport.Height);
+        target = Math.Clamp(target, 0, maxY);
+        // Avoid re-triggering the smooth spring every frame when the active row is already centered.
+        if (Math.Abs(viewer.Offset.Y - target) < 4) return;
+        SmoothScrollTo(viewer, new Vector(viewer.Offset.X, target));
     }
 
     private void OnScrollInteractionPointerPressed(object? sender, PointerPressedEventArgs e)
@@ -2371,8 +2802,11 @@ public partial class MainWindow : Window
             if (viewer is not null)
             {
                 StopSmoothScroll(viewer);
-                if (ReferenceEquals(viewer, FsLyricsScroller) || ReferenceEquals(viewer, _dockLyricsScroller))
+                if (IsLyricScroller(viewer))
+                {
                     _manuallyScrolledLyricViewers.Add(viewer);
+                    _lyricManualScrollUntilUtc = DateTime.UtcNow.AddSeconds(1.5);
+                }
             }
             return;
         }
@@ -2470,8 +2904,11 @@ public partial class MainWindow : Window
             break;
         }
         if (viewer is null) return;
-        if (ReferenceEquals(viewer, FsLyricsScroller) || ReferenceEquals(viewer, _dockLyricsScroller))
+        if (IsLyricScroller(viewer))
+        {
             _manuallyScrolledLyricViewers.Add(viewer);
+            _lyricManualScrollUntilUtc = DateTime.UtcNow.AddSeconds(1.5);
+        }
 
         // Keep the wheel's distance; small touchpad deltas stay fractional and are not discarded.
         double pixelsPerUnit = Math.Clamp(viewer.Viewport.Height * 0.115, 72, 100);
@@ -2545,7 +2982,9 @@ public partial class MainWindow : Window
         double elapsed = _hasLastMotionFrame ? (frameTime - _lastMotionFrameTime).TotalSeconds : 1.0 / 60.0;
         _lastMotionFrameTime = frameTime;
         _hasLastMotionFrame = true;
-        int cap = IsResourceSaverActive ? 30 : CurrentPerformanceMode switch { "Low" => 30, "Auto" => 60, _ => 0 };
+        // Auto/High run on every compositor frame so the lyric spring never drops to half rate
+        // on 60 Hz displays (a strict 1/60 s gate skips every other 16.6 ms frame due to jitter).
+        int cap = IsResourceSaverActive || CurrentPerformanceMode == "Low" ? 30 : 0;
         if (cap > 0 && _lastMotionUpdateTime != TimeSpan.Zero
             && (frameTime - _lastMotionUpdateTime).TotalSeconds < 1.0 / cap)
         {
@@ -2559,6 +2998,8 @@ public partial class MainWindow : Window
 
         if (_smoothScrollStates.Count > 0 || ScrollingTitleTextBlock.HasActiveMarquees)
             EnsureAnimationFramePump();
+        else
+            _hasLastMotionFrame = false;
     }
 
     private void AdvanceSmoothScrolls(double elapsedSeconds)
@@ -2568,7 +3009,7 @@ public partial class MainWindow : Window
             _smoothScrollStates.Clear();
             return;
         }
-        const double omega = 19.0; // critically damped spring; independent of wheel-event cadence
+        const double omega = 18.0; // slightly softer spring for smoother lyric motion
         foreach (var pair in _smoothScrollStates.ToArray())
         {
             var viewer = pair.Key;
@@ -2626,6 +3067,9 @@ public partial class MainWindow : Window
             }
         }
     }
+
+    private bool IsLyricScroller(ScrollViewer viewer) =>
+        ReferenceEquals(viewer, FsLyricsScroller) || ReferenceEquals(viewer, _dockLyricsScroller) || ReferenceEquals(viewer, _flowLyricsScroller);
 
     private void KeepLyricInComfortBand(TextBlock line, ScrollViewer? viewer)
     {
@@ -3289,7 +3733,7 @@ public partial class MainWindow : Window
 
             var sv = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
             _dockLyricsScroller = sv;
-            var stack = new StackPanel { Spacing = 11, Margin = new Thickness(2, 6, 6, 36) };
+            var stack = new StackPanel { Spacing = 11, Margin = new Thickness(2, 6, 6, 120) };
             if (_audio.CurrentTrack is null)
                 stack.Children.Add(EmptyHint("Play a track to see real-time synced lyrics."));
             else if (_currentLyrics is null)
@@ -3466,7 +3910,8 @@ public partial class MainWindow : Window
         try
         {
             await Task.Delay(220, cts.Token);
-            var list = await _yt.SuggestAsync(txt, cts.Token);
+            var list = (await _yt.SuggestAsync(txt, cts.Token))
+                .Where(s => !_store.IsSearchSuggestionExcluded(s)).ToList();
             if (cts.Token.IsCancellationRequested || list.Count == 0)
             {
                 SetSearchSuggestionsVisible(false);
@@ -3687,6 +4132,7 @@ public partial class MainWindow : Window
 
     private TrackItem? ChooseHomeSuggestedTrack(HomeFeedResult feed)
     {
+        if (_homeSuggestedTrack is { } stale && _store.IsTrackExcluded(stale)) _homeSuggestedTrack = null;
         var candidates = feed.Shelves.SelectMany(s => s.Tracks)
             // The right-panel one-tap suggestion must be an audio track, not a video-only/low-confidence
             // feed result that may fail both audio decoders. The user's Hide Video Songs toggle still
@@ -3743,6 +4189,7 @@ public partial class MainWindow : Window
 
             var feed = feedTask.Result;
             foreach (var shelf in feed.Shelves) ApplyDiscoveryExclusions(shelf);
+            if (_homeSuggestedTrack is { } staleSuggested && _store.IsTrackExcluded(staleSuggested)) _homeSuggestedTrack = null;
             var fallbackGenreShelf = feed.Shelves.FirstOrDefault(s => s.Title.Equals("Genres", StringComparison.OrdinalIgnoreCase));
             if (string.IsNullOrEmpty(moodParams)) _cachedHome = feed;
             else if (_cachedHome is not null && feed.MoodChips.Count == 0) feed.MoodChips = _cachedHome.MoodChips;
@@ -4132,6 +4579,7 @@ public partial class MainWindow : Window
         try
         {
             var shelves = await _yt.GetExploreAndChartsAsync();
+            foreach (var shelf in shelves) ApplyDiscoveryExclusions(shelf);
             var root = new StackPanel { Spacing = 24 };
 
             var hdrStack = new StackPanel { Spacing = 3 };
@@ -4139,9 +4587,13 @@ public partial class MainWindow : Window
             hdrStack.Children.Add(new TextBlock { Text = $"Top 100 Charts & Trending Releases  •  Region: {_store.Settings.RegionGl}", FontSize = 13, Foreground = ResBrush("TextSecondaryBrush") });
             root.Children.Add(hdrStack);
 
-            var chartTracks = shelves.SelectMany(s => s.Tracks).DistinctBy(t => t.Id).Take(100).ToList();
+            var chartTracks = shelves.SelectMany(s => s.Tracks)
+                .Where(t => (!_store.Settings.HideVideoSongs || !t.IsVideo) && !_store.IsTrackExcluded(t))
+                .DistinctBy(t => t.Id).Take(100).ToList();
             if (chartTracks.Count == 0 && _cachedHome is not null)
-                chartTracks = _cachedHome.Shelves.SelectMany(s => s.Tracks).DistinctBy(t => t.Id).Take(100).ToList();
+                chartTracks = _cachedHome.Shelves.SelectMany(s => s.Tracks)
+                    .Where(t => (!_store.Settings.HideVideoSongs || !t.IsVideo) && !_store.IsTrackExcluded(t))
+                    .DistinctBy(t => t.Id).Take(100).ToList();
 
             if (chartTracks.Count > 0)
             {
@@ -4261,7 +4713,6 @@ public partial class MainWindow : Window
         result.Videos = result.Videos.Where(t => !_store.IsTrackExcluded(t)).ToList();
         result.Albums = result.Albums.Where(c => !_store.IsMediaCardExcluded(c)).ToList();
         result.Artists = result.Artists.Where(c => !_store.IsMediaCardExcluded(c)).ToList();
-        result.PodcastEpisodes = result.PodcastEpisodes.Where(t => !_store.IsTrackExcluded(t)).ToList();
         if (result.TopResultTrack is { } top && _store.IsTrackExcluded(top)) result.TopResultTrack = null;
         if (result.TopResultCard is { } topCard && _store.IsMediaCardExcluded(topCard)) result.TopResultCard = null;
     }
@@ -4291,7 +4742,7 @@ public partial class MainWindow : Window
             root.Children.Add(new TextBlock { Text = $"Results for \"{query}\"", FontSize = 24, FontWeight = FontWeight.ExtraBold });
 
             var filterRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-            foreach (var (fid, label) in new[] { ("all", "All"), ("songs", "Songs"), ("videos", "Videos"), ("albums", "Albums"), ("artists", "Artists"), ("playlists", "Playlists"), ("podcasts", "Podcasts"), ("episodes", "Episodes") })
+            foreach (var (fid, label) in new[] { ("all", "All"), ("songs", "Songs"), ("videos", "Videos"), ("albums", "Albums"), ("artists", "Artists"), ("playlists", "Playlists") })
             {
                 var cf = fid;
                 var b = new Button
@@ -4345,19 +4796,12 @@ public partial class MainWindow : Window
                 root.Children.Add(BuildShelfElement(new ShelfSection { Title = "Albums", Cards = res.Albums }));
             if (res.Playlists.Count > 0)
                 root.Children.Add(BuildShelfElement(new ShelfSection { Title = "Playlists", Cards = res.Playlists }));
-            if (res.Podcasts.Count > 0)
-                root.Children.Add(BuildShelfElement(new ShelfSection { Title = "Podcasts", Cards = res.Podcasts }));
-            if (res.PodcastEpisodes.Count > 0)
-            {
-                root.Children.Add(SectionHeading("Podcast Episodes", () => _ = _audio.PlayQueueAsync(res.PodcastEpisodes, 0, autoRadioIfSingle: false)));
-                root.Children.Add(BuildTrackListTable(res.PodcastEpisodes, showIndex: false));
-            }
 
             if (!string.IsNullOrEmpty(res.Continuation))
             {
                 string? nextCont = res.Continuation;
-                var seenMoreTrackIds = new HashSet<string>(songs.Concat(videos).Concat(res.PodcastEpisodes).Select(t => t.Id), StringComparer.Ordinal);
-                var seenMoreCardIds = new HashSet<string>(res.Albums.Concat(res.Artists).Concat(res.Playlists).Concat(res.Podcasts).Select(c => c.Kind + ":" + c.Id), StringComparer.Ordinal);
+                var seenMoreTrackIds = new HashSet<string>(songs.Concat(videos).Select(t => t.Id), StringComparer.Ordinal);
+                var seenMoreCardIds = new HashSet<string>(res.Albums.Concat(res.Artists).Concat(res.Playlists).Select(c => c.Kind + ":" + c.Id), StringComparer.Ordinal);
                 var extraHost = new StackPanel { Spacing = 4 };
                 root.Children.Add(extraHost);
 
@@ -4386,12 +4830,6 @@ public partial class MainWindow : Window
                             .Where(t => seenMoreTrackIds.Add(t.Id)).ToList();
                         if (moreTracks.Count > 0)
                             extraHost.Children.Add(BuildTrackListTable(moreTracks, showIndex: false));
-                        var morePodcastEpisodes = more.PodcastEpisodes.Where(t => seenMoreTrackIds.Add(t.Id)).ToList();
-                        if (morePodcastEpisodes.Count > 0)
-                            extraHost.Children.Add(BuildTrackListTable(morePodcastEpisodes, showIndex: false));
-                        var morePodcasts = more.Podcasts.Where(c => seenMoreCardIds.Add(c.Kind + ":" + c.Id)).ToList();
-                        if (morePodcasts.Count > 0)
-                            extraHost.Children.Add(BuildShelfElement(new ShelfSection { Title = "More Podcasts", Cards = morePodcasts }));
                         var moreArtists = more.Artists.Where(c => seenMoreCardIds.Add(c.Kind + ":" + c.Id)).ToList();
                         var moreAlbums = more.Albums.Where(c => seenMoreCardIds.Add(c.Kind + ":" + c.Id)).ToList();
                         var morePlaylists = more.Playlists.Where(c => seenMoreCardIds.Add(c.Kind + ":" + c.Id)).ToList();
@@ -4401,7 +4839,7 @@ public partial class MainWindow : Window
                             extraHost.Children.Add(BuildShelfElement(new ShelfSection { Title = "More Albums", Cards = moreAlbums }));
                         if (morePlaylists.Count > 0)
                             extraHost.Children.Add(BuildShelfElement(new ShelfSection { Title = "More Playlists", Cards = morePlaylists }));
-                        if (moreTracks.Count == 0 && morePodcastEpisodes.Count == 0 && morePodcasts.Count == 0 && moreArtists.Count == 0 && moreAlbums.Count == 0 && morePlaylists.Count == 0)
+                        if (moreTracks.Count == 0 && moreArtists.Count == 0 && moreAlbums.Count == 0 && morePlaylists.Count == 0)
                             ShowToast("No additional results came back from YouTube Music.");
                         if (string.IsNullOrEmpty(nextCont)) moreSearchBtn.IsVisible = false;
                         else { moreSearchBtn.Content = "Load more results"; moreSearchBtn.IsEnabled = true; }
@@ -4416,7 +4854,7 @@ public partial class MainWindow : Window
                 root.Children.Add(moreSearchBtn);
             }
 
-            if (songs.Count == 0 && res.Albums.Count == 0 && res.Artists.Count == 0 && res.Playlists.Count == 0 && res.Podcasts.Count == 0 && res.PodcastEpisodes.Count == 0 && videos.Count == 0)
+            if (songs.Count == 0 && res.Albums.Count == 0 && res.Artists.Count == 0 && res.Playlists.Count == 0 && videos.Count == 0)
                 root.Children.Add(EmptyHint($"No matches found for \"{query}\"."));
 
             SetCenterContent(root);
@@ -4528,7 +4966,8 @@ public partial class MainWindow : Window
             }
             else if (topCard is not null)
             {
-                if (topCard.Kind == "artist") await NavigateToAsync("artist:" + topCard.Id, () => LoadArtistDetailAsync(topCard.Id));
+                if (topCard.Kind == "podcast") await NavigateToAsync("podcast:" + topCard.Id, () => LoadPodcastDetailAsync(topCard.Id));
+                else if (topCard.Kind == "artist") await NavigateToAsync("artist:" + topCard.Id, () => LoadArtistDetailAsync(topCard.Id));
                 else if (topCard.Kind == "album") await NavigateToAsync("album:" + topCard.Id, () => LoadAlbumDetailAsync(topCard.Id));
                 else await NavigateToAsync("playlist:" + topCard.Id, () => LoadPlaylistDetailAsync(topCard.Id));
             }
@@ -4653,13 +5092,29 @@ public partial class MainWindow : Window
         }
     }
 
+    internal async Task LoadPodcastDetailAsync(string showId)
+    {
+        ShowLoadingSkeleton("Loading Podcast...");
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            var page = await _yt.GetPodcastAsync(showId, timeout.Token);
+            RenderDetailPage(page);
+        }
+        catch (Exception ex)
+        {
+            SetCenterContent(ErrorCard("Failed to load podcast", ex.Message, () => _ = LoadPodcastDetailAsync(showId)));
+        }
+    }
+
     internal void RenderLocalPlaylistDetail(LocalPlaylist pl)
     {
         // Keep fractional Spotify durations through the sum; rounding each row first can add seconds.
         var total = TimeSpan.FromMilliseconds(pl.Tracks.Sum(t => Math.Max(0, t.PlaylistDurationSeconds)) * 1000.0);
         string runtime = total.TotalHours >= 1 ? $"{(int)total.TotalHours} hr {total.Minutes} min" : $"{(int)total.TotalMinutes} min {total.Seconds} sec";
-        var sourceLabel = pl.Source switch { "Spotify" => "Spotify playlist", "YouTube Music" => "YouTube Music playlist", _ => "Local playlist" };
-        var ownerLabel = !string.IsNullOrWhiteSpace(pl.OwnerName) ? $"By {pl.OwnerName}" : sourceLabel;
+        if (PlaylistSyncService.NeedsLegacySpotifyClassification(pl)) _ = EnsureLegacySpotifySourcesRecoveredAsync();
+        var sourceLabel = pl.Source switch { "Spotify" => "Spotify playlist", "YouTube Music" => "YouTube Music playlist", _ => "Echo playlist" };
+        var ownerLabel = !string.IsNullOrWhiteSpace(pl.OwnerName) ? $"By {pl.OwnerName} • {sourceLabel}" : sourceLabel;
         var page = new DetailPageResult
         {
             Id = pl.Id, Kind = "local-playlist", Title = pl.Name,
@@ -4839,6 +5294,32 @@ public partial class MainWindow : Window
             var menu = new ContextMenu();
             if (localOwner is not null)
             {
+                if (PlaylistSyncService.CanSync(localOwner))
+                {
+                    var autoSync = new MenuItem
+                    {
+                        Header = "Auto-sync",
+                        ToggleType = MenuItemToggleType.CheckBox,
+                        IsChecked = localOwner.AutoSync,
+                    };
+                    autoSync.Click += (_, _) =>
+                    {
+                        // Avalonia toggles a CheckBox menu item before it raises Click.
+                        // Read that final UI value instead of flipping the model a second time.
+                        bool next = autoSync.IsChecked;
+                        if (localOwner.AutoSync == next) return;
+                        localOwner.AutoSync = next;
+                        _store.SaveNow();
+                        ShowToast(next ? $"Auto-sync on for \"{localOwner.Name}\"" : $"Auto-sync off for \"{localOwner.Name}\"");
+                        if (_activeNavKey == "pl:" + localOwner.Id) RenderLocalPlaylistDetail(localOwner);
+                    };
+                    menu.Items.Add(autoSync);
+                    string sourceName = IsSpotifyPlaylistSource(localOwner) ? "Spotify" : "YouTube Music";
+                    var refresh = new MenuItem { Header = $"Refresh from {sourceName}" };
+                    refresh.Click += async (_, _) => await RefreshPlaylistFromSourceAsync(localOwner, manual: true);
+                    menu.Items.Add(refresh);
+                    AddMenuDivider(menu);
+                }
                 var edit = new MenuItem { Header = "Edit playlist details…" };
                 edit.Click += (_, _) => OpenEditPlaylistModal(localOwner);
                 menu.Items.Add(edit);
@@ -4870,6 +5351,151 @@ public partial class MainWindow : Window
             menu.Open(button);
         };
         return button;
+    }
+
+    private static bool IsSpotifyPlaylistSource(LocalPlaylist playlist)
+    {
+        var url = PlaylistSyncService.ResolveSourceUrl(playlist);
+        return url is not null && url.Contains("spotify.com", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private Task EnsureLegacySpotifySourcesRecoveredAsync()
+    {
+        if (App.VisualSmokeMode) return Task.CompletedTask;
+        var existing = _legacySpotifyRecoveryTask;
+        if (existing is not null) return existing;
+        var task = RecoverLegacySpotifySourcesAsync();
+        _legacySpotifyRecoveryTask = task;
+        return task;
+    }
+
+    private async Task RecoverLegacySpotifySourcesAsync()
+    {
+        var candidates = _store.Playlists.Where(PlaylistSyncService.NeedsLegacySpotifyClassification).ToList();
+        if (candidates.Count == 0) return;
+        using var gate = new SemaphoreSlim(4, 4);
+        var results = await Task.WhenAll(candidates.Select(async playlist =>
+        {
+            await gate.WaitAsync();
+            try
+            {
+                var verdict = await _playlistSync.ClassifyLegacySpotifySourceAsync(playlist);
+                return (Playlist: playlist, Verdict: verdict);
+            }
+            catch
+            {
+                return (Playlist: playlist, Verdict: (bool?)null);
+            }
+            finally { gate.Release(); }
+        }));
+        await Dispatcher.UIThread.InvokeAsync(() =>
+        {
+            var changedIds = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var (playlist, verdict) in results)
+            {
+                if (verdict is null) continue;
+                if (!_store.Playlists.Any(p => p.Id == playlist.Id)) continue;
+                if (PlaylistSyncService.ApplyLegacySpotifyClassification(playlist, verdict.Value))
+                    changedIds.Add(playlist.Id);
+            }
+            if (changedIds.Count == 0) return;
+            _store.SaveNow();
+            RefreshSidebarBadgesAndPlaylists();
+            var active = _store.Playlists.FirstOrDefault(p =>
+                _activeNavKey == "pl:" + p.Id || _activeNavKey == "playlist:" + p.Id);
+            if (active is not null && changedIds.Contains(active.Id))
+                RenderLocalPlaylistDetail(active);
+        });
+    }
+
+    private async Task SyncImportedPlaylistsOnStartupAsync()
+    {
+        if (App.VisualSmokeMode) return;
+        await EnsureLegacySpotifySourcesRecoveredAsync();
+        await Task.Delay(1500);
+        foreach (var playlist in _store.Playlists.Where(PlaylistSyncService.ShouldAutoSync).ToList())
+        {
+            try
+            {
+                var result = await RefreshPlaylistFromSourceAsync(playlist, manual: false);
+                if (result is { Success: false } && IsYouTubeRateLimitMessage(result.Message)) break;
+            }
+            catch { /* startup sync stays silent; manual refresh reports errors. */ }
+            await Task.Delay(350);
+        }
+    }
+
+    private static bool IsYouTubeRateLimitMessage(string? message) =>
+        message is not null && (message.Contains("403", StringComparison.Ordinal) ||
+            message.Contains("429", StringComparison.Ordinal) ||
+            message.Contains("forbidden", StringComparison.OrdinalIgnoreCase) ||
+            message.Contains("YouTube did not answer", StringComparison.OrdinalIgnoreCase));
+
+    private async Task<PlaylistSyncResult?> RefreshPlaylistFromSourceAsync(LocalPlaylist playlist, bool manual)
+    {
+        if (!PlaylistSyncService.CanSync(playlist))
+        {
+            if (manual) ShowToast("This playlist was created in Echo; there is no external source to refresh.");
+            return null;
+        }
+        if (_playlistSyncTasks.TryGetValue(playlist.Id, out var inFlight))
+        {
+            if (manual) ShowToast($"Still refreshing \"{playlist.Name}\"…");
+            var joined = await inFlight;
+            if (manual) AnnouncePlaylistSync(playlist, joined);
+            return joined;
+        }
+
+        var task = RunPlaylistSyncAsync(playlist);
+        _playlistSyncTasks[playlist.Id] = task;
+        if (manual)
+        {
+            string source = IsSpotifyPlaylistSource(playlist) ? "Spotify" : "YouTube Music";
+            ShowToast($"Refreshing \"{playlist.Name}\" from {source}…");
+        }
+        PlaylistSyncResult result;
+        try { result = await task; }
+        finally { _playlistSyncTasks.Remove(playlist.Id); }
+        if (manual) AnnouncePlaylistSync(playlist, result);
+        return result;
+    }
+
+    private void AnnouncePlaylistSync(LocalPlaylist playlist, PlaylistSyncResult result)
+    {
+        if (!result.Success) ShowToast($"Could not refresh \"{playlist.Name}\": {result.Message}");
+        else if (result.UpToDate) ShowToast($"\"{playlist.Name}\" is already up to date ({result.Total} songs).");
+        else ShowToast($"Refreshed \"{playlist.Name}\": {result.Message}");
+    }
+
+    private async Task<PlaylistSyncResult> RunPlaylistSyncAsync(LocalPlaylist playlist)
+    {
+        try
+        {
+            string resolvedUrl = PlaylistSyncService.ResolveSourceUrl(playlist) ?? "";
+            // Fetch and merge off the navigation path. Switching tabs never cancels this fetch,
+            // and the playlist page is only rerendered if it is still the active view at the end.
+            var fresh = await _playlistSync.FetchAsync(playlist);
+            if (!_store.Playlists.Any(p => p.Id == playlist.Id))
+                return PlaylistSyncResult.Fail("The playlist was removed.");
+            var result = PlaylistSyncService.ApplyRefresh(playlist, fresh.Tracks);
+            if (string.IsNullOrWhiteSpace(playlist.SourceUrl) && resolvedUrl.Length > 0)
+                playlist.SourceUrl = resolvedUrl;
+            if (string.IsNullOrWhiteSpace(playlist.OwnerName) && !string.IsNullOrWhiteSpace(fresh.Owner))
+                playlist.OwnerName = fresh.Owner;
+            _store.SaveNow();
+            RefreshSidebarBadgesAndPlaylists();
+            if (_activeNavKey == "pl:" + playlist.Id || _activeNavKey == "playlist:" + playlist.Id)
+                RenderLocalPlaylistDetail(playlist);
+            return result;
+        }
+        catch (OperationCanceledException)
+        {
+            return PlaylistSyncResult.Fail("Refresh was cancelled.");
+        }
+        catch (Exception ex)
+        {
+            return PlaylistSyncResult.Fail(ex.Message);
+        }
     }
 
     private async Task ApplyPlaylistAmbientAsync(Border header, IReadOnlyList<TrackItem> tracks, string? customCoverPath = null)
@@ -4946,13 +5572,47 @@ public partial class MainWindow : Window
             : string.IsNullOrWhiteSpace(page.Thumbnail)
                 ? BuildGeneratedMediaCover(new MediaCardItem { Id = page.Id, Kind = page.Kind, Title = page.Title, Subtitle = page.Subtitle }, 176)
                 : artImg;
+        Control headerArtwork = artwork;
+        if (localOwner is not null && PlaylistSyncService.ShouldAutoSync(localOwner))
+        {
+            var artStack = new Grid();
+            artStack.Children.Add(artwork);
+            var syncBadge = new Border
+            {
+                Width = 18,
+                Height = 18,
+                CornerRadius = new CornerRadius(9),
+                // Accent fill stays visible on dark and light covers and is still small enough
+                // to read as a corner badge, not another control.
+                Background = ResBrush("AccentBrush"),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(100, 255, 255, 255)),
+                BorderThickness = new Thickness(1),
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Bottom,
+                Margin = new Thickness(0, 0, 3, 3),
+                Opacity = 0.94,
+                Child = new PathIcon
+                {
+                    Data = Icons.Sync,
+                    Width = 9,
+                    Height = 9,
+                    Foreground = ResBrush("OnAccentBrush"),
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center,
+                },
+            };
+            // Added after the cover, so it stays above the artwork in the Grid.
+            ToolTip.SetTip(syncBadge, "Auto-sync is on");
+            artStack.Children.Add(syncBadge);
+            headerArtwork = artStack;
+        }
         var artWrap = new Border
         {
             Width = 176, Height = 176, CornerRadius = new CornerRadius(localOwner is not null
                 ? GetPlaylistCoverRadius(localOwner.CoverRoundness, 176)
                 : page.Kind == "artist" ? 88 : 8),
             ClipToBounds = true, Background = ResBrush("BgSurfaceBrush"),
-            BoxShadow = BoxShadows.Parse("0 12 32 0 #66000000"), Child = artwork,
+            BoxShadow = BoxShadows.Parse("0 12 32 0 #66000000"), Child = headerArtwork,
         };
         hdrGrid.Children.Add(artWrap);
 
@@ -4985,7 +5645,7 @@ public partial class MainWindow : Window
             infoStack.Children.Add(new TextBlock { Text = page.Description, FontSize = 12.5, Foreground = ResBrush("TextMutedBrush"), MaxLines = 2, TextWrapping = TextWrapping.Wrap });
 
         var btnRow = new WrapPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 8, 0, 0) };
-        if (page.Tracks.Count > 0)
+        if (page.Tracks.Count > 0 && page.Kind != "podcast")
         {
             btnRow.Children.Add(BuildIconActionButton(Icons.Play, "Play", async () => await _audio.PlayQueueAsync(page.Tracks, 0, autoRadioIfSingle: false, collectionContext: playbackSource), accent: true, size: 48));
             btnRow.Children.Add(BuildIconActionButton(Icons.Shuffle, "Shuffle", async () =>
@@ -5085,7 +5745,7 @@ public partial class MainWindow : Window
                 if (visibleTrackRows.ContainsKey(index)) continue;
                 var track = activeTrackSubset[index];
                 var oneRow = (StackPanel)BuildTrackListTable(new List<TrackItem> { track }, showIndex: true,
-                    localPlaylistOwner: localOwner, showAlbumColumn: page.Kind != "album",
+                    localPlaylistOwner: localOwner, showAlbumColumn: page.Kind is not ("album" or "podcast"),
                     collectionContext: playbackSource, indexOffset: index, includeHeader: false,
                     playbackQueue: activeTrackSubset);
                 if (oneRow.Children.Count == 0) continue;
@@ -5112,7 +5772,7 @@ public partial class MainWindow : Window
             if (useVirtualizedRows && activeTrackSubset.Count > 64)
             {
                 var rows = (StackPanel)BuildTrackListTable(new List<TrackItem>(), showIndex: true,
-                    localPlaylistOwner: localOwner, showAlbumColumn: page.Kind != "album", collectionContext: playbackSource);
+                    localPlaylistOwner: localOwner, showAlbumColumn: page.Kind is not ("album" or "podcast"), collectionContext: playbackSource);
                 virtualizedTrackCanvas = new Canvas
                 {
                     Height = activeTrackSubset.Count * virtualTrackRowHeight,
@@ -5125,7 +5785,7 @@ public partial class MainWindow : Window
             else
             {
                 tableHost.Child = BuildTrackListTable(activeTrackSubset, showIndex: true, localPlaylistOwner: localOwner,
-                    showAlbumColumn: page.Kind != "album", collectionContext: playbackSource);
+                    showAlbumColumn: page.Kind is not ("album" or "podcast"), collectionContext: playbackSource);
             }
             if (useVirtualizedRows && tableHost.GetVisualRoot() is not null)
                 Dispatcher.UIThread.Post(UpdateVisibleTrackRows, DispatcherPriority.Loaded);
@@ -5147,7 +5807,7 @@ public partial class MainWindow : Window
         if (page.Tracks.Count > 0) root.Children.Add(tableHost);
 
         bool CanLoadMoreDetail() => !string.IsNullOrWhiteSpace(page.Continuation)
-            && (page.Kind is "playlist" or "browse" or "album"
+            && (page.Kind is "playlist" or "browse" or "album" or "podcast"
                 || page.Kind == "artist");
         if (CanLoadMoreDetail())
         {
@@ -5167,7 +5827,9 @@ public partial class MainWindow : Window
                 {
                     using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
                     DetailPageResult more;
-                    if (page.Kind == "playlist")
+                    if (page.Kind == "podcast")
+                        more = await _yt.ContinuePodcastAsync(requestedContinuation, timeout.Token);
+                    else if (page.Kind == "playlist")
                         more = await _yt.GetPlaylistContinuationAsync(requestedContinuation, timeout.Token);
                     else if (page.Kind == "artist" && requestedContinuation.StartsWith("VL", StringComparison.Ordinal))
                         more = await _yt.GetPlaylistAsync(requestedContinuation, timeout.Token);
@@ -5241,6 +5903,11 @@ public partial class MainWindow : Window
             var moreParams = shelf.MoreParams;
             seeAllBtn.Click += async (_, _) =>
             {
+                if (moreId.StartsWith("MPSP", StringComparison.Ordinal))
+                {
+                    await NavigateToAsync("podcast:" + moreId, () => LoadPodcastDetailAsync(moreId));
+                    return;
+                }
                 if (moreId.StartsWith("VL", StringComparison.Ordinal) || moreId.StartsWith("PL", StringComparison.Ordinal))
                 {
                     try
@@ -5508,7 +6175,7 @@ public partial class MainWindow : Window
         });
         var icon = new PathIcon
         {
-            Data = card.Kind == "artist" ? Icons.User : Icons.Lyrics,
+            Data = card.Kind == "artist" ? Icons.User : card.Kind == "podcast" ? Icons.Podcasts : Icons.Lyrics,
             Width = size * 0.34,
             Height = size * 0.34,
             Foreground = new SolidColorBrush(Color.FromArgb(190, 255, 255, 255)),
@@ -5719,7 +6386,7 @@ public partial class MainWindow : Window
             // the local playlist page with an empty remote result.
             if (localPlaylist) return;
             if (card.Kind == "podcast")
-                await NavigateToAsync("podcast:" + card.Id, () => LoadPodcastShowViewAsync(card));
+                await NavigateToAsync("podcast:" + card.Id, () => LoadPodcastDetailAsync(card.Id));
             else if (card.Kind == "album")
                 await NavigateToAsync("album:" + card.Id, () => LoadAlbumDetailAsync(card.Id));
             else if (card.Kind == "artist")
@@ -5905,8 +6572,6 @@ public partial class MainWindow : Window
                     var queue = playbackQueue ?? tracks;
                     int queueIndex = idx + indexOffset;
                     await _audio.PlayQueueAsync(queue, queueIndex, autoRadioIfSingle: queue.Count == 1, collectionContext: collectionContext);
-                    if (tr.IsPodcastEpisode && _store.PodcastProgress.TryGetValue(tr.Id, out var episodeProgress) && !episodeProgress.Finished && episodeProgress.PositionSeconds >= 30)
-                        _audio.Seek(episodeProgress.PositionSeconds);
                 }
             };
             AttachTrackRowInteractions(rowBorder, tr, localPlaylistOwner, moreBtn);
@@ -6090,38 +6755,6 @@ public partial class MainWindow : Window
         }
         menu.Items.Add(addToPlMenu);
 
-        if (tr.IsPodcastEpisode)
-        {
-            var speed = BuildIconMenuItem($"Podcast speed · {_store.Settings.PodcastPlaybackSpeed:0.##}×", Icons.Waveform);
-            speed.Click += (_, _) =>
-            {
-                double next = _store.CyclePodcastPlaybackSpeed();
-                if (_audio.CurrentTrack?.IsPodcastEpisode == true) _audio.RefreshPlaybackSpeed();
-                ShowToast($"Podcast playback speed: {next:0.##}×");
-            };
-            menu.Items.Add(speed);
-            if (_store.PodcastProgress.TryGetValue(tr.Id, out var podcastProgress) && !podcastProgress.Finished && !podcastProgress.Dismissed)
-            {
-                var dismiss = BuildIconMenuItem("Dismiss from Continue listening", Icons.CheckCircle);
-                dismiss.Click += (_, _) =>
-                {
-                    _store.DismissPodcastEpisode(tr.Id);
-                    ShowToast("Episode removed from Continue listening");
-                    if (_activeNavKey == "podcasts") _ = LoadPodcastsViewAsync();
-                };
-                menu.Items.Add(dismiss);
-            }
-            if (_audio.CurrentTrack?.Id == tr.Id)
-            {
-                var back = BuildIconMenuItem("Skip back 15 seconds", Icons.Prev);
-                back.Click += (_, _) => _audio.Seek(Math.Max(0, _audio.PositionSeconds - 15));
-                menu.Items.Add(back);
-                var forward = BuildIconMenuItem("Skip ahead 30 seconds", Icons.Next);
-                forward.Click += (_, _) => _audio.Seek(Math.Min(_audio.DurationSeconds, _audio.PositionSeconds + 30));
-                menu.Items.Add(forward);
-            }
-        }
-
         if (localOwner is not null)
         {
             var rmItem = BuildIconMenuItem($"Remove from {localOwner.Name}", Icons.Trash);
@@ -6145,11 +6778,6 @@ public partial class MainWindow : Window
         };
         menu.Items.Add(likeItem);
 
-        bool isDisliked = _store.IsDisliked(tr.Id);
-        var dislikeItem = BuildIconMenuItem(isDisliked ? "Remove from Disliked Songs" : "Dislike this song", isDisliked ? Icons.ThumbDownFilled : Icons.ThumbDownOutline, isDisliked ? new SolidColorBrush(Color.Parse("#FF5A65")) : null);
-        dislikeItem.Click += (_, _) => ToggleDislikeTrack(tr);
-        menu.Items.Add(dislikeItem);
-
         AddMenuDivider(menu);
         var mAddQ = BuildIconMenuItem("Add to Queue", Icons.Queue);
         mAddQ.Click += (_, _) => _audio.AddToQueue(tr);
@@ -6161,6 +6789,22 @@ public partial class MainWindow : Window
         if (!tr.IsLocal)
         {
             AddMenuDivider(menu);
+            bool downloaded = _store.IsDownloaded(tr.Id);
+            var mDownload = BuildIconMenuItem(downloaded ? "Remove download" : "Download", downloaded ? Icons.CheckCircle : Icons.Download);
+            mDownload.Click += (_, _) =>
+            {
+                if (_store.IsDownloaded(tr.Id))
+                {
+                    _store.CancelOrDeleteDownload(tr.Id);
+                    ShowToast($"Removed download: {tr.Title}");
+                }
+                else
+                {
+                    _store.EnqueueDownload(tr, _resolver, _yt.SharedHttp);
+                    ShowToast($"Downloading \"{tr.Title}\"…");
+                }
+            };
+            menu.Items.Add(mDownload);
             var mRadio = BuildIconMenuItem("Go to Song Radio", Icons.Radio);
             mRadio.Click += async (_, _) =>
             {
@@ -6170,6 +6814,14 @@ public partial class MainWindow : Window
                 if (r.Count > 0) await _audio.PlayQueueAsync(r, 0, autoRadioIfSingle: false);
             };
             menu.Items.Add(mRadio);
+        }
+
+        if (_bestPartStartMs is { } bestMs && _audio.CurrentTrack is { } currentBest && currentBest.Id == tr.Id)
+        {
+            AddMenuDivider(menu);
+            var mBest = BuildIconMenuItem($"Jump to best part ({TrackItem.FormatSeconds(bestMs / 1000.0)})", Icons.FastForward);
+            mBest.Click += (_, _) => JumpToBestPart();
+            menu.Items.Add(mBest);
         }
 
         AddMenuDivider(menu);
@@ -6225,45 +6877,6 @@ public partial class MainWindow : Window
     }
 
     // --------------------------------------------------------- Modals & Helpers
-
-    private void OpenDislikedSongsModal()
-    {
-        var stack = new StackPanel { Spacing = 14, Width = 476, HorizontalAlignment = HorizontalAlignment.Stretch };
-        stack.Children.Add(new TextBlock { Text = "Disliked Songs", FontSize = 19, FontWeight = FontWeight.Bold });
-        stack.Children.Add(new TextBlock { Text = "Disliked songs are skipped when possible and filtered from discovery, search suggestions, and radio. Restoring a song makes it eligible again.", FontSize = 12.5, Foreground = ResBrush("TextSecondaryBrush"), TextWrapping = TextWrapping.Wrap });
-        var list = new StackPanel { Spacing = 6 };
-        var empty = new TextBlock { Text = "No disliked songs yet. Use the thumbs-down button beside the player controls or a song’s ⋯ menu.", FontSize = 13, Foreground = ResBrush("TextSecondaryBrush"), TextWrapping = TextWrapping.Wrap, IsVisible = _store.DislikedSongs.Count == 0, Margin = new Thickness(2, 6) };
-        void Refresh()
-        {
-            list.Children.Clear();
-            var disliked = _store.DislikedSongs.ToList();
-            empty.IsVisible = disliked.Count == 0;
-            foreach (var track in disliked)
-            {
-                var item = track;
-                var row = new Grid { ColumnDefinitions = ColumnDefinitions.Parse("*,Auto"), Margin = new Thickness(0, 1) };
-                var copy = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(2, 0, 10, 0) };
-                copy.Children.Add(new TextBlock { Text = item.Title, FontSize = 13.5, FontWeight = FontWeight.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis });
-                copy.Children.Add(new TextBlock { Text = item.ArtistNames, FontSize = 11.5, Foreground = ResBrush("TextSecondaryBrush"), TextTrimming = TextTrimming.CharacterEllipsis });
-                row.Children.Add(copy);
-                var restore = new Button { Classes = { "pill" }, Content = "Restore", Padding = new Thickness(11, 5), VerticalAlignment = VerticalAlignment.Center };
-                restore.Click += (_, _) => { _store.ToggleDislike(item); _audio.RemoveDiscoveryExcludedQueuedTracks(); Refresh(); };
-                Grid.SetColumn(restore, 1);
-                row.Children.Add(restore);
-                list.Children.Add(new Border { Background = ResBrush("BgSurfaceBrush"), CornerRadius = new CornerRadius(8), Padding = new Thickness(9, 7), Child = row });
-            }
-        }
-        Refresh();
-        stack.Children.Add(empty);
-        stack.Children.Add(new ScrollViewer { MaxHeight = 380, Content = list, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
-        var footer = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
-        var done = new Button { Classes = { "accentBtn" }, Content = "Done" };
-        done.Click += (_, _) => { ModalBackdrop.IsVisible = false; RenderSettingsView(); };
-        footer.Children.Add(done);
-        stack.Children.Add(footer);
-        ModalCardHost.Child = stack;
-        ModalBackdrop.IsVisible = true;
-    }
 
     private void OpenContentExclusionsModal()
     {
@@ -6627,6 +7240,7 @@ public partial class MainWindow : Window
             ("Go to Home", () => NavigateToAsync("home", () => LoadHomeViewAsync(null))),
             ("Open Search & Top 100 Charts", () => NavigateToAsync("explore", LoadExploreViewAsync)),
             ("Launch Music Flow (Vertical Discovery)", () => NavigateToAsync("flow", LoadMusicFlowViewAsync)),
+            ("Open Podcasts", () => NavigateToAsync("podcasts", LoadPodcastsViewAsync)),
             ("Open Your Library", () => NavigateToAsync("library", () => { RenderLibraryView("overview"); return Task.CompletedTask; })),
             ("Open 10-Band Equalizer & Slowed+Reverb DSP", () => NavigateToAsync("eq", () => { RenderEqualizerView(); return Task.CompletedTask; })),
             ("Import Spotify Playlist URL", () => NavigateToAsync("spotify", () => { RenderSpotifyImportView(); return Task.CompletedTask; })),
@@ -6749,7 +7363,6 @@ public partial class MainWindow : Window
 
     internal void SetCenterContent(Control view)
     {
-        DetachPodcastAutoLoad();
         _updateVirtualizedDetailRows = null;
         CenterViewHost.Children.Clear();
         CenterViewHost.Children.Add(view);

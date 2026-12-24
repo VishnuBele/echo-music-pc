@@ -126,6 +126,7 @@ public sealed class MusicDnaAndExtras
         foreach (var group in store.History.GroupBy(h => h.VideoId))
         {
             var sample = group.First();
+            if (store.IsTrackExcluded(group.Key, sample.Title, sample.Album, sample.Artists)) continue;
             double score = 0;
             foreach (var h in group)
             {
@@ -138,14 +139,14 @@ public sealed class MusicDnaAndExtras
                 seeds.Add((group.Key, sample.Title, score));
         }
 
-        foreach (var liked in store.LikedSongs.Where(l => !l.IsLocal && seeds.All(s => s.VideoId != l.Id)).Take(5))
+        foreach (var liked in store.LikedSongs.Where(l => !l.IsLocal && !store.IsTrackExcluded(l) && seeds.All(s => s.VideoId != l.Id)).Take(5))
             seeds.Add((liked.Id, liked.Title, 3.5));
 
         if (seeds.Count == 0) return null;
 
         var topSeeds = seeds.OrderByDescending(s => s.Score).Take(2).ToList();
         var recs = new List<TrackItem>();
-        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var seen = topSeeds.Select(s => s.VideoId).ToHashSet(StringComparer.Ordinal);
 
         foreach (var seed in topSeeds)
         {
@@ -154,6 +155,8 @@ public sealed class MusicDnaAndExtras
                 var radio = await _yt.GetRadioQueueAsync(seed.VideoId, ct: ct);
                 foreach (var r in radio)
                 {
+                    if (store.IsTrackExcluded(r)) continue;
+                    if (store.Settings.HideVideoSongs && r.IsVideo) continue;
                     if (seen.Add(r.Id)) recs.Add(r);
                     if (recs.Count >= 16) break;
                 }
@@ -277,6 +280,15 @@ public sealed class MusicDnaAndExtras
 
     // --------------------------------------------------------- 3. Spotify Public URL Importer (Zero API Key!)
 
+    private static List<TrackItem> BuildReusableSpotifyTracks(IReadOnlyList<TrackItem>? existingTracks)
+    {
+        if (existingTracks is null) return new();
+        return existingTracks
+            .Where(track => !track.IsManualAddition && !track.IsLocal && !string.IsNullOrWhiteSpace(track.Id))
+            .Select(track => track.Clone())
+            .ToList();
+    }
+
     private static string NormalizeMatchText(string value)
     {
         var normalized = Regex.Replace((value ?? "").ToLowerInvariant(), @"[^\p{L}\p{N}]+", " ").Trim();
@@ -367,6 +379,15 @@ public sealed class MusicDnaAndExtras
         Uri.TryCreate(rawUrl?.Trim(), UriKind.Absolute, out var uri) &&
         (uri.Scheme is "http" or "https") &&
         (uri.Host.ToLowerInvariant() is "music.youtube.com" or "youtube.com" or "www.youtube.com" or "m.youtube.com" or "youtu.be");
+
+    public static bool TryGetYouTubePlaylistId(string rawUrl, out string playlistId)
+    {
+        playlistId = "";
+        if (!TryGetYouTubeUrlParts(rawUrl, out var parsed, out _)) return false;
+        if (string.IsNullOrWhiteSpace(parsed) || parsed.StartsWith("RD", StringComparison.OrdinalIgnoreCase)) return false;
+        playlistId = parsed;
+        return true;
+    }
 
     public async Task<(string Name, string Owner, List<TrackItem> Tracks)> ImportYouTubeMusicUrlAsync(
         string url, Action<string, double>? onProgress = null, CancellationToken ct = default)
@@ -480,10 +501,39 @@ public sealed class MusicDnaAndExtras
         return (long)Math.Round(numeric * 1000.0);
     }
 
+    public async Task<bool?> IsSpotifyPlaylistIdAsync(string id, CancellationToken ct = default)
+    {
+        id = (id ?? "").Trim();
+        if (id.Length == 0) return false;
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(10));
+            string url = "https://open.spotify.com/oembed?url=" +
+                         Uri.EscapeDataString($"https://open.spotify.com/playlist/{id}");
+            using var request = new HttpRequestMessage(HttpMethod.Get, url);
+            request.Headers.TryAddWithoutValidation("User-Agent", YouTubeClients.WebUa);
+            using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+            if (response.IsSuccessStatusCode) return true;
+            if ((int)response.StatusCode == 404) return false;
+            return null;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     public async Task<(string Name, string Owner, List<TrackItem> MatchedTracks)> ImportSpotifyUrlAsync(
         string spotifyUrl,
         Action<string, double>? onProgress = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool forceRefresh = false,
+        IReadOnlyList<TrackItem>? existingTracks = null)
     {
         // Supports https://open.spotify.com/playlist/ID, /album/ID, /track/ID
         var m = Regex.Match(spotifyUrl.Trim(), @"spotify\.com/(?:intl-[a-z-]+/)?(playlist|album|track)/([A-Za-z0-9]+)", RegexOptions.IgnoreCase);
@@ -493,7 +543,7 @@ public sealed class MusicDnaAndExtras
         var kind = m.Groups[1].Value.ToLowerInvariant();
         var id = m.Groups[2].Value;
         string cacheKey = kind + ":" + id;
-        if (_spotifyImportCache.TryGetValue(cacheKey, out var cachedImport))
+        if (!forceRefresh && _spotifyImportCache.TryGetValue(cacheKey, out var cachedImport))
         {
             onProgress?.Invoke($"Loaded {cachedImport.Tracks.Count} matched tracks from cache", 1);
             return (cachedImport.Name, cachedImport.Owner, cachedImport.Tracks.Select(t => t.Clone()).ToList());
@@ -589,11 +639,38 @@ public sealed class MusicDnaAndExtras
 
         var matched = new List<TrackItem>();
         int done = 0;
-        using var sem = new SemaphoreSlim(6, 6);
+        int failedSearches = 0;
+        using var sem = new SemaphoreSlim(3, 3);
         var slots = new TrackItem?[rawEntries.Count];
-
-        var tasks = rawEntries.Select(async (entry, idx) =>
+        var reusable = BuildReusableSpotifyTracks(existingTracks);
+        var pendingIndexes = new List<int>();
+        for (int i = 0; i < rawEntries.Count; i++)
         {
+            var entry = rawEntries[i];
+            int reuseIndex = reusable.FindIndex(candidate =>
+                TextMatchScore(entry.Title, candidate.Title) >= 0.78 &&
+                TextMatchScore(entry.Artist.Split(new[] { ',', ';', '&' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim() ?? entry.Artist, candidate.ArtistNames) >= 0.42 &&
+                (entry.DurationMs <= 0 || candidate.SpotifyDurationMilliseconds <= 0 ||
+                 Math.Abs(entry.DurationMs - candidate.SpotifyDurationMilliseconds) <= 2_500));
+            if (reuseIndex >= 0)
+            {
+                var reuse = reusable[reuseIndex];
+                reusable.RemoveAt(reuseIndex);
+                var copy = reuse.Clone();
+                copy.IsManualAddition = false;
+                slots[i] = copy;
+                int cur = Interlocked.Increment(ref done);
+                onProgress?.Invoke($"Matched {cur}/{rawEntries.Count}: {entry.Title}", 0.1 + 0.9 * cur / rawEntries.Count);
+            }
+            else
+            {
+                pendingIndexes.Add(i);
+            }
+        }
+
+        var tasks = pendingIndexes.Select(async idx =>
+        {
+            var entry = rawEntries[idx];
             await sem.WaitAsync(ct);
             try
             {
@@ -601,15 +678,24 @@ public sealed class MusicDnaAndExtras
                 var sr = await _yt.SearchAsync(q, "songs", ct: ct);
                 slots[idx] = PickSpotifyMatch(entry, sr);
             }
-            catch { }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+                Interlocked.Increment(ref failedSearches);
+            }
             finally
             {
                 sem.Release();
                 int cur = Interlocked.Increment(ref done);
                 onProgress?.Invoke($"Matched {cur}/{rawEntries.Count}: {entry.Title}", 0.1 + 0.9 * cur / rawEntries.Count);
             }
-        });
-        await Task.WhenAll(tasks);
+        }).ToList();
+        if (tasks.Count > 0) await Task.WhenAll(tasks);
+        if (forceRefresh && failedSearches > 0)
+            throw new InvalidOperationException($"YouTube did not answer {failedSearches} track lookup(s). The playlist was left unchanged; try again in a moment.");
 
         for (int i = 0; i < slots.Length; i++)
         {

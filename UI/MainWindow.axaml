@@ -272,16 +272,16 @@
                   <TextBlock Text="Search" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center"/>
                 </StackPanel>
               </Button>
+              <Button x:Name="NavPodcastsBtn" Classes="navItem">
+                <StackPanel Orientation="Horizontal" Spacing="14">
+                  <PathIcon Data="{x:Static ui:Icons.Podcasts}" Width="17" Height="17"/>
+                  <TextBlock Text="Podcasts" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                </StackPanel>
+              </Button>
               <Button x:Name="NavFlowBtn" Classes="navItem">
                 <StackPanel Orientation="Horizontal" Spacing="14">
                   <PathIcon Data="{x:Static ui:Icons.Flow}" Width="17" Height="17" Foreground="{DynamicResource AccentBrush}"/>
                   <TextBlock Text="Music Flow" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center"/>
-                </StackPanel>
-              </Button>
-              <Button x:Name="NavPodcastsBtn" Classes="navItem">
-                <StackPanel Orientation="Horizontal" Spacing="14">
-                  <PathIcon Data="{x:Static ui:Icons.Podcast}" Width="17" Height="17"/>
-                  <TextBlock Text="Podcasts" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center"/>
                 </StackPanel>
               </Button>
               <Button x:Name="NavLibraryBtn" Classes="navItem">
@@ -524,7 +524,7 @@
         <Grid ColumnDefinitions="300,*,300">
 
           <!-- Left: 56x56 Art + Ellipsized Title/Artist + Like -->
-          <Grid Grid.Column="0" ColumnDefinitions="56,*,Auto,Auto,Auto" VerticalAlignment="Center">
+          <Grid Grid.Column="0" ColumnDefinitions="56,*,Auto,Auto" VerticalAlignment="Center">
             <Button Grid.Column="0" x:Name="NowArtExpandBtn" Classes="ghost" Padding="0" Width="56" Height="56" CornerRadius="6" ToolTip.Tip="Open Fullscreen Player (F)">
               <Border Width="56" Height="56" CornerRadius="6" ClipToBounds="True" Background="{DynamicResource BgCardBrush}">
                 <Image x:Name="NowPlayingArtImg" Stretch="UniformToFill" RenderOptions.BitmapInterpolationMode="HighQuality"/>
@@ -551,10 +551,7 @@
             <Button Grid.Column="2" x:Name="NowLikeBtn" Classes="ghost" Padding="7" VerticalAlignment="Center" ToolTip.Tip="Save to Liked Songs (L)">
               <PathIcon x:Name="NowLikeIcon" Data="{x:Static ui:Icons.HeartOutline}" Width="16" Height="16"/>
             </Button>
-            <Button Grid.Column="3" x:Name="NowDislikeBtn" Classes="ghost" Padding="6" VerticalAlignment="Center" ToolTip.Tip="Dislike this song">
-              <PathIcon x:Name="NowDislikeIcon" Data="{x:Static ui:Icons.ThumbDownOutline}" Width="16" Height="16"/>
-            </Button>
-            <Button Grid.Column="4" x:Name="NowMoreBtn" Classes="ghost" Padding="6" VerticalAlignment="Center" ToolTip.Tip="Song actions and content exclusions">
+            <Button Grid.Column="3" x:Name="NowMoreBtn" Classes="ghost" Padding="6" VerticalAlignment="Center" ToolTip.Tip="Song actions and content exclusions">
               <PathIcon Data="{x:Static ui:Icons.More}" Width="16" Height="16"/>
             </Button>
           </Grid>
@@ -568,18 +565,23 @@
               <Button x:Name="SkipBack10Btn" Classes="ghost" Padding="5,3" IsVisible="False" ToolTip.Tip="Rewind 10s">
                 <TextBlock Text="-10s" FontSize="10.5" FontWeight="Bold"/>
               </Button>
-              <Button x:Name="PrevBtn" Classes="ghost" Padding="6" ToolTip.Tip="Previous (Ctrl+Left)">
+              <Button x:Name="PrevBtn" Classes="ghost" Padding="6" CornerRadius="999" ToolTip.Tip="Previous (Ctrl+Left)">
                 <PathIcon Data="{x:Static ui:Icons.Prev}" Width="17" Height="17"/>
               </Button>
               <Button x:Name="PlayPauseBtn" Classes="ghost" Padding="0" Width="36" Height="36" ToolTip.Tip="Play / Pause (Space)">
                 <ui:ScallopBadgeControl x:Name="PlayPauseScallop" Width="34" Height="34"/>
               </Button>
-              <Button x:Name="NextBtn" Classes="ghost" Padding="6" ToolTip.Tip="Next (Ctrl+Right)">
+              <Button x:Name="NextBtn" Classes="ghost" Padding="6" CornerRadius="999" ToolTip.Tip="Next (Ctrl+Right)">
                 <PathIcon Data="{x:Static ui:Icons.Next}" Width="17" Height="17"/>
               </Button>
               <Button x:Name="SkipFwd10Btn" Classes="ghost" Padding="5,3" IsVisible="False" ToolTip.Tip="Forward 10s">
                 <TextBlock Text="+10s" FontSize="10.5" FontWeight="Bold"/>
               </Button>
+              <Border x:Name="BestPartHost" Width="0" Margin="-6,0" Opacity="0" IsHitTestVisible="False" VerticalAlignment="Center">
+                <Button x:Name="BestPartBtn" Classes="pill" Padding="9,4" HorizontalContentAlignment="Center" VerticalContentAlignment="Center" ToolTip.Tip="Jump to the best part">
+                  <TextBlock Text="Best Part" FontSize="10.5" FontWeight="Bold" HorizontalAlignment="Center" TextAlignment="Center"/>
+                </Button>
+              </Border>
               <Button x:Name="RepeatBtn" Classes="ghost" Padding="6" ToolTip.Tip="Repeat (R)">
                 <PathIcon x:Name="RepeatIcon" Data="{x:Static ui:Icons.Repeat}" Width="15" Height="15"/>
               </Button>
@@ -626,10 +628,11 @@
       <Grid>
         <Image x:Name="FsBackdropImg" Stretch="UniformToFill" Opacity="0.48" IsHitTestVisible="False">
           <Image.Effect>
-            <BlurEffect Radius="72"/>
+            <BlurEffect Radius="12"/>
           </Image.Effect>
         </Image>
         <Border Background="#88080A0D" IsHitTestVisible="False"/>
+        <Canvas x:Name="FsAmbientLayer" IsHitTestVisible="False" ClipToBounds="True"/>
 
         <Grid RowDefinitions="Auto,*" Margin="38,40,38,28">
           <Grid Grid.Row="0" ColumnDefinitions="Auto,*,Auto">
@@ -646,6 +649,10 @@
             </StackPanel>
 
             <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+              <StackPanel Orientation="Horizontal" Spacing="2" VerticalAlignment="Center" Margin="0,0,6,0">
+                <Button x:Name="FsModeArtBtn" Classes="pill" Content="Music art" FontSize="11.5" Padding="10,5" Background="#28FFFFFF" Foreground="White" BorderThickness="0"/>
+                <Button x:Name="FsModeLyricsBtn" Classes="pill" Content="Lyrics" FontSize="11.5" Padding="10,5" Background="#10FFFFFF" Foreground="#B8FFFFFF" BorderThickness="0"/>
+              </StackPanel>
               <Button x:Name="FsLyricsRefreshBtn" Classes="ghost" Width="32" Height="32" Padding="0" CornerRadius="8" HorizontalContentAlignment="Center" VerticalContentAlignment="Center" ToolTip.Tip="Refresh lyrics">
                 <PathIcon Data="{x:Static ui:Icons.Refresh}" Width="15" Height="15" Foreground="White"/>
               </Button>
@@ -659,8 +666,8 @@
             </StackPanel>
           </Grid>
 
-          <Grid Grid.Row="1" ColumnDefinitions="410,*" Margin="0,18,0,0">
-            <StackPanel Grid.Column="0" VerticalAlignment="Center" HorizontalAlignment="Center" Width="340" Spacing="16">
+          <Grid Grid.Row="1" x:Name="FsContentGrid" ColumnDefinitions="410,*" Margin="0,18,0,0">
+            <StackPanel x:Name="FsLeftPane" Grid.Column="0" VerticalAlignment="Center" HorizontalAlignment="Center" Width="340" Spacing="16">
               <Border Width="300" Height="300" CornerRadius="16" ClipToBounds="True" Background="#24FFFFFF" BoxShadow="0 22 56 0 #80000000" HorizontalAlignment="Center">
                 <Grid ClipToBounds="True">
                   <Image x:Name="FsArtImg" Stretch="UniformToFill" RenderOptions.BitmapInterpolationMode="HighQuality"/>
@@ -681,9 +688,6 @@
                   </Button>
                   <Button x:Name="FsLikeBtn" Classes="ghost" Width="38" Height="38" Background="#26FFFFFF">
                     <PathIcon x:Name="FsLikeIcon" Data="{x:Static ui:Icons.HeartOutline}" Width="16" Height="16" Foreground="White"/>
-                  </Button>
-                  <Button x:Name="FsDislikeBtn" Classes="ghost" Width="38" Height="38" Background="#26FFFFFF" ToolTip.Tip="Dislike this song">
-                    <PathIcon x:Name="FsDislikeIcon" Data="{x:Static ui:Icons.ThumbDownOutline}" Width="16" Height="16" Foreground="White"/>
                   </Button>
                 </StackPanel>
               </Grid>
@@ -711,9 +715,17 @@
               </StackPanel>
             </StackPanel>
 
-            <Border Grid.Column="1" Margin="34,0,0,0" Background="#16FFFFFF" CornerRadius="20" Padding="32,22">
+            <Border x:Name="FsLyricsPane" Grid.Column="1" Margin="34,0,0,0" Background="#0EFFFFFF" CornerRadius="20" Padding="0" ClipToBounds="True">
               <ScrollViewer x:Name="FsLyricsScroller" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto" HorizontalContentAlignment="Center">
-                <StackPanel x:Name="FsLyricsStack" Spacing="16" Margin="0,24,0,80" HorizontalAlignment="Center"/>
+                <ScrollViewer.OpacityMask>
+                  <LinearGradientBrush StartPoint="0%,0%" EndPoint="0%,100%">
+                    <GradientStop Offset="0" Color="#00000000"/>
+                    <GradientStop Offset="0.10" Color="#FF000000"/>
+                    <GradientStop Offset="0.90" Color="#FF000000"/>
+                    <GradientStop Offset="1" Color="#00000000"/>
+                  </LinearGradientBrush>
+                </ScrollViewer.OpacityMask>
+                <StackPanel x:Name="FsLyricsStack" Spacing="12" Margin="0,120,0,120" HorizontalAlignment="Center"/>
               </ScrollViewer>
             </Border>
           </Grid>

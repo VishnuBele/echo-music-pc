@@ -35,13 +35,16 @@ public sealed class TrackItem
     public string DurationText { get; set; } = "";
     public string Thumbnail { get; set; } = "";
     public bool IsVideo { get; set; }
-    public bool IsPodcastEpisode { get; set; }
+    public bool IsEpisode { get; set; }
     public bool Explicit { get; set; }
     public string? Plays { get; set; }
     public string? PlaylistId { get; set; }
     public string? SetVideoId { get; set; }
     public string? LocalFilePath { get; set; }
     public long AddedAt { get; set; }
+    // True when the user added this copy inside Echo. Source refreshes keep it even if the
+    // imported playlist no longer contains a track with the same title or video id.
+    public bool IsManualAddition { get; set; }
 
     [JsonIgnore]
     public string ArtistNames =>
@@ -85,13 +88,14 @@ public sealed class TrackItem
         DurationText = DurationText,
         Thumbnail = Thumbnail,
         IsVideo = IsVideo,
-        IsPodcastEpisode = IsPodcastEpisode,
+        IsEpisode = IsEpisode,
         Explicit = Explicit,
         Plays = Plays,
         PlaylistId = PlaylistId,
         SetVideoId = SetVideoId,
         LocalFilePath = LocalFilePath,
         AddedAt = AddedAt,
+        IsManualAddition = IsManualAddition,
     };
 }
 
@@ -109,20 +113,6 @@ public sealed class MediaCardItem
     public List<ArtistRef> Artists { get; set; } = new();
 }
 
-public sealed class PodcastEpisodeProgress
-{
-    public string Id { get; set; } = "";
-    public double PositionSeconds { get; set; }
-    public double DurationSeconds { get; set; }
-    public bool Finished { get; set; }
-    public long UpdatedAt { get; set; }
-    public string Title { get; set; } = "";
-    public string Show { get; set; } = "";
-    public string ShowBrowseId { get; set; } = "";
-    public string Thumbnail { get; set; } = "";
-    public bool Dismissed { get; set; }
-}
-
 public sealed class MoodChip
 {
     public string Title { get; set; } = "";
@@ -137,14 +127,6 @@ public sealed class ShelfSection
     public List<MediaCardItem> Cards { get; set; } = new();
     public string? MoreBrowseId { get; set; }
     public string? MoreParams { get; set; }
-}
-
-public sealed class PodcastDiscoveryResult
-{
-    public List<ShelfSection> Sections { get; set; } = new();
-    public List<TrackItem> Episodes { get; set; } = new();
-    public List<MediaCardItem> Shows { get; set; } = new();
-    public string? Continuation { get; set; }
 }
 
 public sealed class HomeFeedResult
@@ -164,8 +146,6 @@ public sealed class SearchPageResult
     public List<MediaCardItem> Albums { get; set; } = new();
     public List<MediaCardItem> Artists { get; set; } = new();
     public List<MediaCardItem> Playlists { get; set; } = new();
-    public List<MediaCardItem> Podcasts { get; set; } = new();
-    public List<TrackItem> PodcastEpisodes { get; set; } = new();
     public string? Continuation { get; set; }
 }
 
@@ -261,6 +241,9 @@ public sealed class LocalPlaylist
     public string OwnerName { get; set; } = "";
     public string Source { get; set; } = "Local";
     public string SpotifySourceId { get; set; } = "";
+    public string SourceUrl { get; set; } = "";
+    public bool AutoSync { get; set; } = true;
+    public long LastSyncedAt { get; set; }
     public string CustomCoverPath { get; set; } = "";
     // Percentage of the maximum corner radius (0 = square, 100 = circular).
     // 14 preserves the legacy size * 0.07 appearance for existing playlists.
@@ -318,7 +301,7 @@ public sealed class DownloadEntry
 public sealed class AppSettings
 {
     public int UiDesignGeneration { get; set; } = 5;
-    public string Theme { get; set; } = "SpotifyGreen"; // SpotifyGreen | EchoDark | EchoLight | AmoledBlack | AppleVelvet | NothingMono | PookiePink | RosePetalBloom | LateNight
+    public string Theme { get; set; } = "SpotifyGreen"; // SpotifyGreen | EchoDark | EchoLight | AmoledBlack | AppleVelvet | NothingMono | PookiePink | RosePetalBloom | LateNight | NothingDark | NothingLight
     public string PlayerStyle { get; set; } = "Circle"; // Circle (Spotify Desktop) | Scallop (Echo Expressive)
     public string PlayerSliderStyle { get; set; } = "Slim"; // Bar | Wavy | Slim | Squiggly
     public bool WavyPlayPauseButton { get; set; } = true;
@@ -351,7 +334,6 @@ public sealed class AppSettings
     public double[] EqBands { get; set; } = new double[10]; // 31..16k dB
     public double BassBoostDb { get; set; } = 0.0;
     public double PlaybackSpeed { get; set; } = 1.0;
-    public double PodcastPlaybackSpeed { get; set; } = 1.0;
     public bool PitchLockSpeed { get; set; } = false; // false = Vinyl (Slowed+Reverb/Nightcore), true = WSOLA Constant-Pitch Time-Stretch
     public bool AmbientReverb { get; set; } = false;
     public double ReverbMix { get; set; } = 0.24;

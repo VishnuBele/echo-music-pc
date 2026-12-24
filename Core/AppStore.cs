@@ -9,9 +9,6 @@ public sealed class PersistentDatabase
 {
     public AppSettings Settings { get; set; } = new();
     public List<TrackItem> LikedSongs { get; set; } = new();
-    public List<TrackItem> DislikedSongs { get; set; } = new();
-    public List<MediaCardItem> FollowedPodcasts { get; set; } = new();
-    public Dictionary<string, PodcastEpisodeProgress> PodcastProgress { get; set; } = new(StringComparer.Ordinal);
     public List<MediaCardItem> SavedAlbums { get; set; } = new();
     public List<MediaCardItem> FollowedArtists { get; set; } = new();
     public List<LocalPlaylist> Playlists { get; set; } = new();
@@ -52,9 +49,6 @@ public sealed class AppStore
 
     public AppSettings Settings => _db.Settings;
     public List<TrackItem> LikedSongs => _db.LikedSongs;
-    public List<TrackItem> DislikedSongs => _db.DislikedSongs;
-    public List<MediaCardItem> FollowedPodcasts => _db.FollowedPodcasts;
-    public Dictionary<string, PodcastEpisodeProgress> PodcastProgress => _db.PodcastProgress;
     public List<MediaCardItem> SavedAlbums => _db.SavedAlbums;
     public List<MediaCardItem> FollowedArtists => _db.FollowedArtists;
     public List<LocalPlaylist> Playlists => _db.Playlists;
@@ -70,13 +64,13 @@ public sealed class AppStore
     public event Action? LibraryChanged;
     public event Action? DownloadsChanged;
 
-    public AppStore()
+    public AppStore(string? dataDir = null)
     {
         var baseAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         if (string.IsNullOrWhiteSpace(baseAppData))
             baseAppData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "share");
 
-        DataDir = Path.Combine(baseAppData, "EchoMusic");
+        DataDir = string.IsNullOrWhiteSpace(dataDir) ? Path.Combine(baseAppData, "EchoMusic") : dataDir;
         DownloadsDir = Path.Combine(DataDir, "Downloads");
         ArtCacheDir = Path.Combine(DataDir, "ArtCache");
         DbPath = Path.Combine(DataDir, "echo_state.json");
@@ -145,9 +139,6 @@ public sealed class AppStore
             _db = new PersistentDatabase();
         }
         _db.ContentExclusions ??= new List<ContentExclusion>();
-        _db.DislikedSongs ??= new List<TrackItem>();
-        _db.FollowedPodcasts ??= new List<MediaCardItem>();
-        _db.PodcastProgress ??= new Dictionary<string, PodcastEpisodeProgress>(StringComparer.Ordinal);
         if (!_db.Settings.CrossfadeDefaultMigrationDone)
         {
             if (_db.Settings.CrossfadeSeconds <= 0) _db.Settings.CrossfadeSeconds = 5;
@@ -155,6 +146,7 @@ public sealed class AppStore
             migratedCrossfadeDefault = true;
         }
         _db.Settings.CrossfadeSeconds = Math.Clamp(_db.Settings.CrossfadeSeconds, 0, 12);
+        _db.Settings.ReverbMix = Math.Clamp(_db.Settings.ReverbMix, 0.0, 0.65);
         // Windows media-session integration stays enabled; expose no user-facing toggle for this required default.
         _db.Settings.SmtcEnabled = true;
         if (_db.Settings.PlayerStyle == "LiquidGlass") _db.Settings.PlayerStyle = "Circle";
@@ -167,8 +159,6 @@ public sealed class AppStore
         _db.Settings.ResourceSaverMode = saverPolicy == "On";
         if (_db.Settings.EqBands is null || _db.Settings.EqBands.Length != 10)
             _db.Settings.EqBands = new double[10];
-        if (!double.IsFinite(_db.Settings.PodcastPlaybackSpeed) || _db.Settings.PodcastPlaybackSpeed is < 0.5 or > 2.0)
-            _db.Settings.PodcastPlaybackSpeed = 1.0;
 
         bool migratedLegacySession = false;
         if (OperatingSystem.IsWindows() && File.Exists(AuthSessionPath))
@@ -280,22 +270,62 @@ public sealed class AppStore
     private static string NormalizeExclusionName(string? value) =>
         string.Join(" ", (value ?? "").Trim().ToLowerInvariant().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
 
-    private static string ExclusionIdentity(string kind, string? id, string? name) =>
-        !string.IsNullOrWhiteSpace(id) ? kind + "|id:" + id.Trim() : kind + "|name:" + NormalizeExclusionName(name);
+    private static bool ExclusionNameMatches(string kind, string? candidateName, string? excludedName)
+    {
+        var candidate = NormalizeExclusionName(candidateName);
+        var excluded = NormalizeExclusionName(excludedName);
+        if (string.IsNullOrWhiteSpace(candidate) || string.IsNullOrWhiteSpace(excluded)) return false;
+        if (string.Equals(candidate, excluded, StringComparison.Ordinal)) return true;
+        // Imported tracks can join collaborators into one artist label ("A & B") while the
+        // block was made from a separate artist row ("A"), or the reverse. Match whole artist
+        // names in both directions so the same artist cannot slip back into recommendations.
+        if (string.Equals(kind, "artist", StringComparison.OrdinalIgnoreCase))
+        {
+            var paddedCandidate = " " + candidate + " ";
+            var paddedExcluded = " " + excluded + " ";
+            return paddedCandidate.Contains(paddedExcluded, StringComparison.Ordinal)
+                || paddedExcluded.Contains(paddedCandidate, StringComparison.Ordinal);
+        }
+        return false;
+    }
+
+    private bool MatchesExclusion(ContentExclusion x, string kind, string? id, string? name)
+    {
+        if (!string.Equals(x.Kind, kind, StringComparison.OrdinalIgnoreCase)) return false;
+        if (!string.IsNullOrWhiteSpace(id) && !string.IsNullOrWhiteSpace(x.Id) &&
+            string.Equals(x.Id.Trim(), id.Trim(), StringComparison.OrdinalIgnoreCase)) return true;
+        // Always check the display name too: recommendations can return another upload id for
+        // the same song, or omit the artist id entirely.
+        return ExclusionNameMatches(kind, name, x.Name);
+    }
 
     public bool IsContentExcluded(string kind, string? id, string? name = null)
     {
-        var key = ExclusionIdentity(kind, id, name);
-        if (key.EndsWith("|name:", StringComparison.Ordinal)) return false;
-        return ContentExclusions.Any(x => ExclusionIdentity(x.Kind, x.Id, x.Name) == key);
+        if (string.IsNullOrWhiteSpace(id) && string.IsNullOrWhiteSpace(name)) return false;
+        return ContentExclusions.Any(x => MatchesExclusion(x, kind, id, name));
     }
 
-    public bool IsTrackExcluded(TrackItem track)
+    public bool IsTrackExcluded(TrackItem track) =>
+        IsTrackExcluded(track.Id, track.Title, track.Album, track.Artists);
+
+    public bool IsTrackExcluded(string? id, string? title, AlbumRef? album, IEnumerable<ArtistRef> artists)
     {
-        if (IsDisliked(track.Id)) return true;
-        if (IsContentExcluded("track", track.Id, track.Title)) return true;
-        if (track.Album is { } album && IsContentExcluded("album", album.Id, album.Name)) return true;
-        return track.Artists.Any(a => IsContentExcluded("artist", a.Id, a.Name));
+        if (IsContentExcluded("track", id, title)) return true;
+        if (album is { } a && IsContentExcluded("album", a.Id, a.Name)) return true;
+        return artists.Any(artist => IsContentExcluded("artist", artist.Id, artist.Name));
+    }
+
+    public bool IsSearchSuggestionExcluded(string suggestion)
+    {
+        var normalized = NormalizeExclusionName(suggestion);
+        if (normalized.Length < 3) return false;
+        var padded = " " + normalized + " ";
+        return ContentExclusions.Any(x =>
+        {
+            if (x.Kind is not ("track" or "album" or "artist")) return false;
+            var excluded = NormalizeExclusionName(x.Name);
+            return excluded.Length >= 3 && padded.Contains(" " + excluded + " ", StringComparison.Ordinal);
+        });
     }
 
     public bool IsMediaCardExcluded(MediaCardItem card) =>
@@ -303,8 +333,7 @@ public sealed class AppStore
 
     public bool SetContentExcluded(string kind, string? id, string name, string subtitle, bool excluded)
     {
-        var key = ExclusionIdentity(kind, id, name);
-        var existing = ContentExclusions.FirstOrDefault(x => ExclusionIdentity(x.Kind, x.Id, x.Name) == key);
+        var existing = ContentExclusions.FirstOrDefault(x => MatchesExclusion(x, kind, id, name));
         if (excluded)
         {
             if (existing is null)
@@ -321,95 +350,6 @@ public sealed class AppStore
     // --------------------------------------------------------- Library Mutations
 
     public bool IsLiked(string videoId) => LikedSongs.Any(t => t.Id == videoId);
-    public bool IsDisliked(string videoId) => DislikedSongs.Any(t => t.Id == videoId);
-
-    public bool ToggleDislike(TrackItem track, InnerTubeClient? yt = null)
-    {
-        int index = DislikedSongs.FindIndex(t => t.Id == track.Id);
-        bool disliked;
-        if (index >= 0)
-        {
-            DislikedSongs.RemoveAt(index);
-            disliked = false;
-        }
-        else
-        {
-            DislikedSongs.Insert(0, track.Clone());
-            bool wasLiked = LikedSongs.RemoveAll(t => t.Id == track.Id) > 0;
-            if (wasLiked && yt is { IsSignedIn: true } && !track.IsLocal)
-                _ = Task.Run(() => yt.RateSongOnCloudAsync(track.Id, false));
-            disliked = true;
-        }
-        SaveDebounced();
-        LibraryChanged?.Invoke();
-        return disliked;
-    }
-
-    public bool TogglePodcastFollow(MediaCardItem show)
-    {
-        int index = FollowedPodcasts.FindIndex(p => p.Id.Equals(show.Id, StringComparison.Ordinal));
-        bool followed;
-        if (index >= 0) { FollowedPodcasts.RemoveAt(index); followed = false; }
-        else { var copy = new MediaCardItem { Id = show.Id, Kind = "podcast", Title = show.Title, Subtitle = show.Subtitle, Thumbnail = show.Thumbnail, Params = show.Params }; FollowedPodcasts.Insert(0, copy); followed = true; }
-        SaveDebounced();
-        LibraryChanged?.Invoke();
-        return followed;
-    }
-
-    public void UpdatePodcastProgress(TrackItem track, double positionSeconds, double durationSeconds)
-    {
-        if (!track.IsPodcastEpisode || string.IsNullOrWhiteSpace(track.Id)) return;
-        var old = PodcastProgress.GetValueOrDefault(track.Id);
-        if (positionSeconds < 30 && old is null) return;
-        durationSeconds = durationSeconds > 0 ? durationSeconds : old?.DurationSeconds ?? track.DurationSeconds;
-        double endMargin = durationSeconds > 0 ? Math.Clamp(durationSeconds * 0.05, 60, 180) : 60;
-        bool finished = durationSeconds > 0 && durationSeconds - positionSeconds < endMargin;
-        PodcastProgress[track.Id] = new PodcastEpisodeProgress
-        {
-            Id = track.Id,
-            PositionSeconds = finished ? 0 : Math.Max(0, positionSeconds),
-            DurationSeconds = durationSeconds,
-            Finished = finished || (old?.Finished == true && positionSeconds < 30),
-            UpdatedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-            Title = track.Title,
-            Show = track.Artists.FirstOrDefault()?.Name ?? old?.Show ?? "",
-            ShowBrowseId = track.Artists.FirstOrDefault()?.Id ?? old?.ShowBrowseId ?? "",
-            Thumbnail = track.Thumbnail.Length > 0 ? track.Thumbnail : old?.Thumbnail ?? "",
-            Dismissed = false,
-        };
-        if (PodcastProgress.Count > 500)
-            foreach (var id in PodcastProgress.Values.OrderBy(p => p.UpdatedAt).Take(PodcastProgress.Count - 500).Select(p => p.Id).ToList()) PodcastProgress.Remove(id);
-        SaveDebounced();
-    }
-
-    public List<PodcastEpisodeProgress> GetPodcastInProgress() =>
-        PodcastProgress.Values.Where(p => !p.Finished && !p.Dismissed && p.PositionSeconds > 0).OrderByDescending(p => p.UpdatedAt).ToList();
-
-    public bool DismissPodcastEpisode(string id)
-    {
-        if (!PodcastProgress.TryGetValue(id, out var entry)) return false;
-        entry.Dismissed = true;
-        SaveDebounced();
-        return true;
-    }
-
-    public void RestorePodcastEpisode(string id)
-    {
-        if (PodcastProgress.TryGetValue(id, out var entry) && entry.Dismissed)
-        {
-            entry.Dismissed = false;
-            SaveDebounced();
-        }
-    }
-
-    public double CyclePodcastPlaybackSpeed()
-    {
-        double[] speeds = { 1.0, 1.25, 1.5, 1.75, 2.0, 0.75 };
-        int index = Array.FindIndex(speeds, s => Math.Abs(s - Settings.PodcastPlaybackSpeed) < 0.01);
-        Settings.PodcastPlaybackSpeed = speeds[(index + 1) % speeds.Length];
-        SaveDebounced();
-        return Settings.PodcastPlaybackSpeed;
-    }
 
     public bool ToggleLike(TrackItem track, InnerTubeClient? yt = null)
     {
@@ -425,7 +365,6 @@ public sealed class AppStore
             var copy = track.Clone();
             copy.AddedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             LikedSongs.Insert(0, copy);
-            DislikedSongs.RemoveAll(t => t.Id == track.Id);
             nowLiked = true;
         }
         SaveDebounced();
@@ -501,6 +440,7 @@ public sealed class AppStore
         if (pl.Tracks.Any(t => t.Id == track.Id)) return false;
         var copy = track.Clone();
         copy.AddedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        copy.IsManualAddition = true;
         pl.Tracks.Add(copy);
         pl.UpdatedAt = copy.AddedAt;
         SaveDebounced();

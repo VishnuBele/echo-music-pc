@@ -596,9 +596,41 @@ public static class SingleInstanceIpc
     // Isolate the direct test build from any installed Echo Music process. Without this distinct
     // pipe, a test launch would hand activation to the old installed build and exit immediately.
     private const string PipeName = "EchoMusicDesktop_DirectRunTest_v205";
+    private const string MutexName = "EchoMusicDesktop_DirectRunTest_Mutex_v206";
 #else
     private const string PipeName = "EchoMusicDesktop_SingleInstance_v2";
+    private const string MutexName = "EchoMusicDesktop_SingleInstance_Mutex_v206";
 #endif
+    private static Mutex? _primaryMutex;
+
+    public static bool TryAcquirePrimaryInstance()
+    {
+        try
+        {
+            _primaryMutex = new Mutex(initiallyOwned: true, MutexName, out bool createdNew);
+            if (createdNew) return true;
+            _primaryMutex.Dispose();
+            _primaryMutex = null;
+            return false;
+        }
+        catch
+        {
+            // If a platform cannot create the mutex, keep the pipe-only behavior.
+            return true;
+        }
+    }
+
+    public static void ReleasePrimaryInstance()
+    {
+        try
+        {
+            if (_primaryMutex is null) return;
+            _primaryMutex.ReleaseMutex();
+            _primaryMutex.Dispose();
+        }
+        catch { }
+        finally { _primaryMutex = null; }
+    }
 
     public static bool TryForwardArgsToRunningInstance(string[] args)
     {
@@ -837,6 +869,7 @@ public static class Win32TaskbarIconHelper
                 "MobileSabrina" => Path.Combine("Assets", "MobileIcons", "sabrina-1.ico"),
                 "MobileSabrina2" => Path.Combine("Assets", "MobileIcons", "sabrina-2.ico"),
                 "MobileSadie" => Path.Combine("Assets", "MobileIcons", "sadie.ico"),
+                "MobileGta6" => Path.Combine("Assets", "MobileIcons", "gta6.ico"),
                 "MonoWhite" => Path.Combine("Assets", "MobileIcons", "echo-white.ico"),
                 "MonoBlack" => Path.Combine("Assets", "MobileIcons", "echo-black.ico"),
                 _ => Path.Combine("Assets", "echo-emerald-v20.ico"),
@@ -873,7 +906,7 @@ public static class Win32TaskbarIconHelper
 
 public static class DynamicConfigService
 {
-    public const string CurrentAppVersion = "2.0.6";
+    public const string CurrentAppVersion = "2.0.7";
 
     public static void ApplyOverridesIfPresent(string dataDir)
     {

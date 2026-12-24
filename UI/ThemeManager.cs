@@ -91,6 +91,19 @@ public static class ThemeManager
             Color.Parse("#27B6C8FF"), Color.Parse("#F4F7FF"), Color.Parse("#B8C6E0"), Color.Parse("#7E91B4"),
             Color.Parse("#7DA8FF"), Color.Parse("#54D6D0"), Color.Parse("#07101D")),
 
+        // Nothing-inspired monochrome themes with the signature red accent.
+        new("NothingDark", "Nothing OLED Dark", true,
+            Color.Parse("#000000"), Color.Parse("#0A0A0A"), Color.Parse("#121212"),
+            Color.Parse("#191919"), Color.Parse("#252525"), Color.Parse("#000000"),
+            Color.Parse("#26FFFFFF"), Color.Parse("#FFFFFF"), Color.Parse("#B8B8B8"), Color.Parse("#7A7A7A"),
+            Color.Parse("#D71921"), Color.Parse("#FF3B30"), Color.Parse("#FFFFFF")),
+
+        new("NothingLight", "Nothing Light", false,
+            Color.Parse("#F2F2F2"), Color.Parse("#FFFFFF"), Color.Parse("#FFFFFF"),
+            Color.Parse("#FFFFFF"), Color.Parse("#E8E8E8"), Color.Parse("#FAFAFA"),
+            Color.Parse("#1A000000"), Color.Parse("#111111"), Color.Parse("#5A5A5A"), Color.Parse("#868686"),
+            Color.Parse("#D71921"), Color.Parse("#B31219"), Color.Parse("#FFFFFF")),
+
     };
 
     public static ThemePalette GetPalette(string id)

@@ -600,18 +600,35 @@ public sealed class ScallopBadgeControl : Control
             double bw = size * 0.095;
             double bh = size * 0.31;
             double gap = size * 0.062;
-            context.DrawRectangle(fg, null, new Rect(cx - gap - bw, cy - bh * 0.5, bw, bh), 1.5, 1.5);
-            context.DrawRectangle(fg, null, new Rect(cx + gap, cy - bh * 0.5, bw, bh), 1.5, 1.5);
+            context.DrawRectangle(fg, null, new Rect(cx - gap - bw, cy - bh * 0.5, bw, bh), 2.0, 2.0);
+            context.DrawRectangle(fg, null, new Rect(cx + gap, cy - bh * 0.5, bw, bh), 2.0, 2.0);
         }
         else
         {
             var tri = new StreamGeometry();
             double s = size * 0.19;
+            // Slightly rounded play triangle: each sharp corner is replaced
+            // with a short quadratic curve so the glyph reads as smoothed.
+            double d = s * 0.22;
+            double ux = 0.8628, uy = 0.5056;
+            var pAB = new Point(cx - s * 0.52 + d * ux, cy - s * 0.92 + d * uy);
+            var pBA = new Point(cx + s * 1.05 - d * ux, cy - d * uy);
+            var pBC = new Point(cx + s * 1.05 - d * ux, cy + d * uy);
+            var pCB = new Point(cx - s * 0.52 + d * ux, cy + s * 0.92 - d * uy);
+            var pCA = new Point(cx - s * 0.52, cy + s * 0.92 - d);
+            var pAC = new Point(cx - s * 0.52, cy - s * 0.92 + d);
+            var A = new Point(cx - s * 0.52, cy - s * 0.92);
+            var B = new Point(cx + s * 1.05, cy);
+            var C = new Point(cx - s * 0.52, cy + s * 0.92);
             using (var g = tri.Open())
             {
-                g.BeginFigure(new Point(cx - s * 0.52, cy - s * 0.92), true);
-                g.LineTo(new Point(cx + s * 1.05, cy));
-                g.LineTo(new Point(cx - s * 0.52, cy + s * 0.92));
+                g.BeginFigure(pAB, true);
+                g.LineTo(pBA);
+                g.QuadraticBezierTo(B, pBC);
+                g.LineTo(pCB);
+                g.QuadraticBezierTo(C, pCA);
+                g.LineTo(pAC);
+                g.QuadraticBezierTo(A, pAB);
                 g.EndFigure(true);
             }
             context.DrawGeometry(fg, null, tri);
